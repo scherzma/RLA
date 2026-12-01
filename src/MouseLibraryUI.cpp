@@ -1,6 +1,7 @@
 #include "App.h"
 #include <imgui.h>
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <format>
 #include <shellapi.h>
@@ -27,6 +28,66 @@ std::string PersistLibrary(const MouseLibrary& library, const std::filesystem::p
 void FillText(char* buffer, size_t capacity, const std::string& text) {
     const auto count=(std::min)(capacity-1,text.size()); std::copy_n(text.data(),count,buffer); buffer[count]='\0';
 }
+
+// Library view state. Hover is applied one frame later, so every table can
+// highlight all setups of the hovered mouse (same mouse, other settings) at once.
+struct LibraryView {
+    std::string hoverMouse, hoverSetup, pinnedMouse;
+    std::string nextMouse, nextSetup;
+    char filter[128]{};
+} libraryView;
+
+std::string MouseOf(const MouseLibrary& library, const std::string& setupId) {
+    const auto* setup=library.FindSetup(setupId);
+    return setup ? setup->mouseId : std::string();
+}
+std::string HighlightMouse(const MouseLibrary& library) {
+    if (!libraryView.hoverMouse.empty()) return libraryView.hoverMouse;
+    return library.FindMouse(libraryView.pinnedMouse) ? libraryView.pinnedMouse : std::string();
+}
+size_t SetupCountOf(const MouseLibrary& library, const std::string& mouseId) {
+    size_t count=0;
+    for (const auto& setup : library.Setups()) if (setup.mouseId==mouseId) ++count;
+    return count;
+}
+void WatchHover(const MouseLibrary& library, const std::string& setupId) {
+    if (!ImGui::IsItemHovered()) return;
+    libraryView.nextSetup=setupId; libraryView.nextMouse=MouseOf(library,setupId);
+}
+void WatchMouseHover(const std::string& mouseId) {
+    if (ImGui::IsItemHovered()) { libraryView.nextMouse=mouseId; libraryView.nextSetup.clear(); }
+}
+// Call after TableNextRow. Setups of the hovered (or pinned) mouse are lit;
+// the row under the cursor is lit stronger.
+void PaintRow(const MouseLibrary& library, const std::string& setupA, const std::string& setupB={}) {
+    const auto mouse=HighlightMouse(library);
+    if (mouse.empty()) return;
+    if (MouseOf(library,setupA)!=mouse && (setupB.empty() || MouseOf(library,setupB)!=mouse)) return;
+    const bool own=setupA==libraryView.hoverSetup || setupB==libraryView.hoverSetup;
+    ImGui::TableSetBgColor(ImGuiTableBgTarget_RowBg0,own ? IM_COL32(70,110,190,110) : IM_COL32(70,110,190,52));
+}
+bool FilterActive() { return libraryView.filter[0]!='\0'; }
+bool ContainsCi(const std::string& text, const char* needle) {
+    if (!needle[0]) return true;
+    auto lower=[](std::string value) {
+        for (char& c : value) c=static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        return value;
+    };
+    return lower(text).find(lower(needle))!=std::string::npos;
+}
+bool SetupMatches(const MouseLibrary& library, const std::string& setupId) {
+    return ContainsCi(library.Label(setupId),libraryView.filter);
+}
+void TogglePin(const MouseLibrary& library, const std::string& setupId) {
+    const auto mouse=MouseOf(library,setupId);
+    libraryView.pinnedMouse=libraryView.pinnedMouse==mouse ? std::string() : mouse;
+}
+void FinishLibraryView(const MouseLibrary& library) {
+    libraryView.hoverMouse=std::move(libraryView.nextMouse); libraryView.nextMouse.clear();
+    libraryView.hoverSetup=std::move(libraryView.nextSetup); libraryView.nextSetup.clear();
+    if (!library.FindMouse(libraryView.pinnedMouse)) libraryView.pinnedMouse.clear();
+}
+const ImVec4 HighlightText{0.55f,0.75f,1.0f,1.0f};
 }
 
 void App::LibraryChanged() { libraryDirty_=true; rankingDirty_=true; }
@@ -263,7 +324,8 @@ void App::RenderPlacement(bool dataAgeView) {
         ImGui::TableHeadersRow();
         // Pairs with both placements first, largest shift first.
         std::vector<const PlacementBalance*> order;
-        for (const auto& row : rows) if (row.balanced || showSinglePlacement_) order.push_back(&row);
+        for (const auto& row : rows) if ((row.balanced || showSinglePlacement_) &&
+            (!FilterActive() || SetupMatches(mouseLibrary_,row.first) || SetupMatches(mouseLibrary_,row.second))) order.push_back(&row);
         std::stable_sort(order.begin(),order.end(),[](const PlacementBalance* a,const PlacementBalance* b) {
             if (a->balanced!=b->balanced) return a->balanced;
             return a->balanced && std::abs(a->positive.medianMs-a->negative.medianMs)>std::abs(b->positive.medianMs-b->negative.medianMs);
@@ -274,9 +336,10 @@ void App::RenderPlacement(bool dataAgeView) {
             const bool detailed=sameMouse || !setupA || !setupB || setupA->connection!=setupB->connection || setupA->pollingHz!=setupB->pollingHz;
             const auto first=setupName(row->first,detailed), second=setupName(row->second,detailed);
             ImGui::PushID(row->first.c_str()); ImGui::PushID(row->second.c_str());
-            ImGui::TableNextRow(); ImGui::TableNextColumn();
+            ImGui::TableNextRow(); PaintRow(mouseLibrary_,row->first,row->second); ImGui::TableNextColumn();
             ImGui::TextUnformatted(std::format("{} vs {}",first,second).c_str());
             if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s\nvs\n%s",mouseLibrary_.Label(row->first).c_str(),mouseLibrary_.Label(row->second).c_str());
+            if (sameMouse) WatchHover(mouseLibrary_,row->first);
             for (const auto* group : {&row->positive,&row->negative}) {
                 ImGui::TableNextColumn();
                 if (!group->runs) { ImGui::TextDisabled("no runs yet"); continue; }
@@ -335,6 +398,19 @@ void App::RenderMouseLibrary() {
     if (libraryPage_==0) ImGui::TextWrapped("Save one name per mouse. Add wired or wireless setups under that name. Polling rate is detected automatically during recording.");
     if (libraryMessage_!="Mouse library saved." && libraryMessage_!="Saving mouse library...") ImGui::TextWrapped("%s",libraryMessage_.c_str());
     if (librarySaveFailed_ && ImGui::Button("Retry saving")) librarySaveFailed_=false;
+    ImGui::TextDisabled("%zu mice | %zu setups | %zu saved results",
+        mouseLibrary_.Mice().size(),mouseLibrary_.Setups().size(),mouseLibrary_.Comparisons().size());
+    ImGui::SetNextItemWidth(320);
+    ImGui::InputTextWithHint("##Library filter","Filter by mouse, connection, Hz or notes...",libraryView.filter,sizeof(libraryView.filter));
+    if (FilterActive()) {
+        ImGui::SameLine();
+        if (ImGui::SmallButton("Clear filter")) libraryView.filter[0]='\0';
+    }
+    if (const auto* pinned=mouseLibrary_.FindMouse(libraryView.pinnedMouse)) {
+        ImGui::TextColored(HighlightText,"Highlight pinned: %s (%zu setups)",pinned->name.c_str(),SetupCountOf(mouseLibrary_,pinned->id));
+        ImGui::SameLine();
+        if (ImGui::SmallButton("Unpin")) libraryView.pinnedMouse.clear();
+    }
     ImGui::BeginDisabled(libraryReadOnly_);
     if (libraryPage_==0) {
     ImGui::SeparatorText("Name and link your mice");
@@ -395,16 +471,32 @@ void App::RenderMouseLibrary() {
         }
     }
     ImGui::SeparatorText("Saved mice and setups");
+    ImGui::TextDisabled("Hover a mouse or setup: all setups of that mouse are highlighted, here and in the rankings.");
     ImGui::BeginDisabled(state_==AppState::Recording);
+    size_t shownMice=0;
     for (const auto& mouse : mouseLibrary_.Mice()) {
+        const bool mouseMatches=ContainsCi(mouse.name,libraryView.filter);
+        bool anySetup=false;
+        for (const auto& setup : mouseLibrary_.Setups())
+            if (setup.mouseId==mouse.id && (mouseMatches || SetupMatches(mouseLibrary_,setup.id))) anySetup=true;
+        if (FilterActive() && !mouseMatches && !anySetup) continue;
+        ++shownMice;
+        const bool lit=HighlightMouse(mouseLibrary_)==mouse.id;
         ImGui::PushID(mouse.id.c_str());
+        if (lit) ImGui::PushStyleColor(ImGuiCol_Text,HighlightText);
         const bool expanded=ImGui::TreeNodeEx("Setups",ImGuiTreeNodeFlags_DefaultOpen,"%s",mouse.name.c_str());
+        if (lit) ImGui::PopStyleColor();
+        WatchMouseHover(mouse.id);
         ImGui::SameLine();
         if (ImGui::SmallButton("Delete mouse")) { deleteKind_="mouse"; deleteId_=mouse.id; deleteLabel_=mouse.name; }
         if (expanded) {
             for (const auto& setup : mouseLibrary_.Setups()) if (setup.mouseId==mouse.id) {
+                if (FilterActive() && !mouseMatches && !SetupMatches(mouseLibrary_,setup.id)) continue;
                 ImGui::PushID(setup.id.c_str());
-                ImGui::TextUnformatted(mouseLibrary_.Label(setup.id).c_str()); ImGui::SameLine();
+                if (lit) ImGui::TextColored(HighlightText,"%s",mouseLibrary_.Label(setup.id).c_str());
+                else ImGui::TextUnformatted(mouseLibrary_.Label(setup.id).c_str());
+                WatchHover(mouseLibrary_,setup.id);
+                ImGui::SameLine();
                 if (ImGui::SmallButton("Delete setup")) { deleteKind_="setup"; deleteId_=setup.id; deleteLabel_=mouseLibrary_.Label(setup.id); }
                 ImGui::PopID();
             }
@@ -412,12 +504,14 @@ void App::RenderMouseLibrary() {
         }
         ImGui::PopID();
     }
+    if (FilterActive() && !shownMice) ImGui::TextDisabled("No mice or setups match the filter.");
     ImGui::EndDisabled();
     ImGui::SeparatorText("After recording");
     if (ImGui::Checkbox("Analyze and add valid results to rankings automatically",&mouseLibrary_.autoRank)) LibraryChanged();
     ImGui::TextWrapped("Move both mice together through several smooth back-and-forth cycles. Click or press Esc to stop raw capture. Each completed recording is saved automatically.");
     if (ImGui::Button("Continue to recording")) showLibrary_=false;
     ImGui::EndDisabled();
+    FinishLibraryView(mouseLibrary_);
     return;
     }
     ImGui::SeparatorText("Latest recording");
@@ -459,6 +553,7 @@ void App::RenderMouseLibrary() {
         rankingDirty_=false;
     }
     ImGui::TextWrapped("Typical combines enabled runs. Fastest and Latest show single runs against the reference. Negative = faster; positive = slower. Order is based on Typical.");
+    ImGui::TextDisabled("Hover a mouse setup: all setups of the same mouse (other settings) are highlighted. Click a setup name to pin the highlight.");
     std::map<int,const MouseRank*> references;
     for (const auto& row : ranking_) if (row.group) {
         auto& reference=references[row.group];
@@ -482,12 +577,34 @@ void App::RenderMouseLibrary() {
                 ImGui::TableSetupColumn(title,ImGuiTableColumnFlags_WidthFixed,115);
             ImGui::TableSetupColumn("Runs",ImGuiTableColumnFlags_WidthFixed,55);
             ImGui::TableHeadersRow();
+            size_t shownRows=0;
             for (const auto& row : ranking_) {
                 if (row.group!=group) continue;
+                // The reference stays visible, so a filtered table keeps its meaning.
+                if (FilterActive() && row.setupId!=reference->setupId && !SetupMatches(mouseLibrary_,row.setupId)) continue;
+                ++shownRows;
                 ImGui::PushID(row.setupId.c_str());
-                ImGui::TableNextRow(); ImGui::TableNextColumn(); ImGui::Text("%d",row.place);
-                ImGui::TableNextColumn(); ImGui::TextUnformatted(mouseLibrary_.Label(row.setupId).c_str());
-                ImGui::TableNextColumn(); ImGui::Text("%+.3f",row.relativeMs-reference->relativeMs);
+                ImGui::TableNextRow(); PaintRow(mouseLibrary_,row.setupId);
+                ImGui::TableNextColumn(); ImGui::Text("%d",row.place);
+                ImGui::TableNextColumn();
+                if (ImGui::Selectable(mouseLibrary_.Label(row.setupId).c_str(),false)) TogglePin(mouseLibrary_,row.setupId);
+                WatchHover(mouseLibrary_,row.setupId);
+                if (ImGui::IsItemHovered()) {
+                    const auto mouse=MouseOf(mouseLibrary_,row.setupId);
+                    std::string tip;
+                    for (const auto& other : ranking_) {
+                        if (other.group!=group || other.setupId==row.setupId || MouseOf(mouseLibrary_,other.setupId)!=mouse) continue;
+                        tip+=std::format("{}: {:+.3f} ms Typical vs this setup\n",mouseLibrary_.Label(other.setupId),other.relativeMs-row.relativeMs);
+                    }
+                    if (tip.empty()) tip="Only setup of this mouse in this table.\n";
+                    tip+=libraryView.pinnedMouse==mouse ? "\nClick to unpin this mouse." : "\nClick to pin the highlight for this mouse.";
+                    ImGui::SetTooltip("%s",tip.c_str());
+                }
+                ImGui::TableNextColumn();
+                const double typical=row.relativeMs-reference->relativeMs;
+                if (typical<-0.005) ImGui::TextColored(ImVec4(0.45f,0.85f,0.45f,1.0f),"%+.3f",typical);
+                else if (typical>0.005) ImGui::TextColored(ImVec4(1.0f,0.55f,0.4f,1.0f),"%+.3f",typical);
+                else ImGui::Text("%+.3f",typical);
                 const bool isReference=row.setupId==reference->setupId;
                 const auto direct=mouseLibrary_.DirectRuns(row.setupId,reference->setupId,rankingMethod);
                 auto resultCell=[&](const char* id,double value,const std::string& key) {
@@ -500,6 +617,7 @@ void App::RenderMouseLibrary() {
                     }
                     ImGui::PushID(id); ImGui::BeginDisabled(state_==AppState::Recording);
                     if (ImGui::Selectable(std::format("{:+.3f}",value).c_str(),false)) openRankingKey=key;
+                    WatchHover(mouseLibrary_,row.setupId);
                     if (ImGui::IsItemHovered()) ImGui::SetTooltip("Click to open this recording.");
                     ImGui::EndDisabled(); ImGui::PopID();
                 };
@@ -511,6 +629,7 @@ void App::RenderMouseLibrary() {
                 ImGui::PopID();
             }
             ImGui::EndTable();
+            if (FilterActive() && shownRows<=1) ImGui::TextDisabled("No setups match the filter in this table (reference stays visible).");
         }
         ImGui::PopID();
     }
@@ -540,17 +659,30 @@ void App::RenderMouseLibrary() {
             ImGui::TableSetupColumn("Test B",ImGuiTableColumnFlags_WidthStretch);
             for (const char* name : {"Method","B-A ms","Spread ms","Cycles","Angle deg","Run","Remove"}) ImGui::TableSetupColumn(name,ImGuiTableColumnFlags_WidthFixed,85);
             ImGui::TableSetupScrollFreeze(0,1); ImGui::TableHeadersRow();
+            size_t shownRuns=0;
             for (size_t i=0;i<rows.size();++i) {
                 const auto& [run,index,calculated]=rows[i];
+                if (FilterActive() && !SetupMatches(mouseLibrary_,run.setupA) && !SetupMatches(mouseLibrary_,run.setupB)) continue;
+                ++shownRuns;
                 const auto bestEntry=bestRuns.find({run.setupA,run.setupB});
                 const bool best=bestEntry!=bestRuns.end() && bestEntry->second==i;
-                ImGui::PushID(static_cast<int>(i)); ImGui::TableNextRow(); ImGui::TableNextColumn();
+                ImGui::PushID(static_cast<int>(i)); ImGui::TableNextRow(); PaintRow(mouseLibrary_,run.setupA,run.setupB); ImGui::TableNextColumn();
                 bool enabled=run.enabled; ImGui::BeginDisabled(libraryReadOnly_);
                 if (ImGui::Checkbox("##Use run",&enabled)) { mouseLibrary_.SetEnabled(index,enabled); LibraryChanged(); }
                 if (calculated && ImGui::IsItemHovered()) ImGui::SetTooltip("Uses the Pipeline result of this recording, so this also changes the Pipeline ranking.");
                 ImGui::EndDisabled();
-                ImGui::TableNextColumn(); ImGui::TextUnformatted(mouseLibrary_.Label(run.setupA).c_str());
-                ImGui::TableNextColumn(); ImGui::TextUnformatted(mouseLibrary_.Label(run.setupB).c_str());
+                auto setupCell=[&](const std::string& setupId,const char* idSuffix) {
+                    ImGui::TableNextColumn();
+                    const bool lit=!HighlightMouse(mouseLibrary_).empty() && MouseOf(mouseLibrary_,setupId)==HighlightMouse(mouseLibrary_);
+                    if (lit) ImGui::PushStyleColor(ImGuiCol_Text,HighlightText);
+                    if (ImGui::Selectable(std::format("{}{}",mouseLibrary_.Label(setupId),idSuffix).c_str(),false)) TogglePin(mouseLibrary_,setupId);
+                    if (lit) ImGui::PopStyleColor();
+                    WatchHover(mouseLibrary_,setupId);
+                    if (ImGui::IsItemHovered()) ImGui::SetTooltip("All setups of this mouse are highlighted.\n%s",
+                        libraryView.pinnedMouse==MouseOf(mouseLibrary_,setupId) ? "Click to unpin this mouse." : "Click to pin the highlight for this mouse.");
+                };
+                setupCell(run.setupA,"##A");
+                setupCell(run.setupB,"##B");
                 ImGui::TableNextColumn(); ImGui::TextUnformatted(calculated ? "Data age calc." : run.method==LatencyMethod::DataAge ? "Data age" : run.method==4 ? "All" : run.method==2 ? "Min + half" : run.method==1 ? "Half-height" : run.method==0 ? "Minima" : "Maxima");
                 if (calculated && ImGui::IsItemHovered()) ImGui::SetTooltip("Calculated: Pipeline result + (T_B - T_A)/2 from the detected Hz.\nOpen and analyze the run to measure it.");
                 ImGui::TableNextColumn(); ImGui::Text("%+.3f",run.differenceMs);
@@ -576,8 +708,10 @@ void App::RenderMouseLibrary() {
                 ImGui::PopID();
             }
             ImGui::EndTable();
+            if (FilterActive()) ImGui::TextDisabled("%zu of %zu runs match the filter.",shownRuns,rows.size());
         }
         if (!openKey.empty()) OpenRankedRun(openKey);
     }
+    FinishLibraryView(mouseLibrary_);
 }
 }
