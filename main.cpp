@@ -6,21 +6,47 @@
 #endif
 
 #include <Windows.h>
+#include <dwmapi.h>
+#include <algorithm>
+#include <cmath>
 #include <memory>
 #include <string>
 
 #include <imgui.h>
+#include <imgui_impl_win32.h>
 #include "src/App.h"
 #include "resource.h"
 #include "src/WindowMessages.h"
 #include "src/ResponsivenessMonitor.h"
 #include "src/FramePacer.h"
 
+#ifndef WM_DPICHANGED
+#define WM_DPICHANGED 0x02E0
+#endif
+
 // Forward declare message handler from imgui_impl_win32.cpp
 extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam);
 
 // Global app instance
 static std::unique_ptr<RLA::App> g_app;
+
+static void AdjustWindowRectForDpiCompat(RECT* rect, DWORD style, DWORD exStyle, UINT dpi) {
+    using AdjustForDpiFn = BOOL(WINAPI*)(LPRECT, DWORD, BOOL, DWORD, UINT);
+    if (const HMODULE user32 = GetModuleHandleW(L"user32.dll")) {
+        if (const auto fn = reinterpret_cast<AdjustForDpiFn>(GetProcAddress(user32, "AdjustWindowRectExForDpi"))) {
+            if (fn(rect, style, FALSE, exStyle, dpi)) return;
+        }
+    }
+    AdjustWindowRectEx(rect, style, FALSE, exStyle);
+}
+
+static void EnableDarkTitleBar(HWND hwnd) {
+    const BOOL dark = TRUE;
+    // Attribute 20 is DWMWA_USE_IMMERSIVE_DARK_MODE on Windows 10 20H1+ and Windows 11; 19 is the earlier build ID.
+    if (FAILED(DwmSetWindowAttribute(hwnd, 20, &dark, sizeof(dark)))) {
+        DwmSetWindowAttribute(hwnd, 19, &dark, sizeof(dark));
+    }
+}
 
 LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     // Always keep the raw-capture exit path available, even if ImGui has focus.
@@ -38,6 +64,17 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 
         // Note: WM_INPUT is now handled by InputEngine's dedicated thread
         // for accurate timestamps independent of VSync
+
+        case WM_DPICHANGED: {
+            const UINT dpi = HIWORD(wParam);
+            if (const auto* suggested = reinterpret_cast<const RECT*>(lParam)) {
+                SetWindowPos(hwnd, nullptr, suggested->left, suggested->top,
+                    suggested->right - suggested->left, suggested->bottom - suggested->top,
+                    SWP_NOZORDER | SWP_NOACTIVATE);
+            }
+            if (g_app && dpi > 0) g_app->OnDpiChanged(static_cast<float>(dpi) / 96.0f);
+            return 0;
+        }
 
         case WM_SIZE:
             if (wParam != SIZE_MINIMIZED && g_app) {
@@ -75,6 +112,9 @@ int WINAPI WinMain(
     (void)hPrevInstance;
     (void)lpCmdLine;
 
+    // Render at native display resolution so text and plots stay crisp on scaled displays.
+    ImGui_ImplWin32_EnableDpiAwareness();
+
     // Register window class
     WNDCLASSEXW wc{};
     wc.cbSize = sizeof(WNDCLASSEXW);
@@ -94,12 +134,22 @@ int WINAPI WinMain(
         return 1;
     }
 
-    // Create window
-    int width = 1280;
-    int height = 720;
+    // Create window scaled to the primary monitor DPI, clamped to fit the work area.
+    const HMONITOR monitor = MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY);
+    const float dpiScale = std::clamp(ImGui_ImplWin32_GetDpiScaleForMonitor(monitor), 1.0f, 4.0f);
+    int width = static_cast<int>(std::lround(1280.0f * dpiScale));
+    int height = static_cast<int>(std::lround(720.0f * dpiScale));
+    MONITORINFO monitorInfo{};
+    monitorInfo.cbSize = sizeof(monitorInfo);
+    if (GetMonitorInfoW(monitor, &monitorInfo)) {
+        const int maxWidth = static_cast<int>((monitorInfo.rcWork.right - monitorInfo.rcWork.left) * 0.9);
+        const int maxHeight = static_cast<int>((monitorInfo.rcWork.bottom - monitorInfo.rcWork.top) * 0.9);
+        if (maxWidth > 640) width = (std::min)(width, maxWidth);
+        if (maxHeight > 480) height = (std::min)(height, maxHeight);
+    }
 
     RECT rect = { 0, 0, width, height };
-    AdjustWindowRect(&rect, WS_OVERLAPPEDWINDOW, FALSE);
+    AdjustWindowRectForDpiCompat(&rect, WS_OVERLAPPEDWINDOW, 0, static_cast<UINT>(std::lround(96.0f * dpiScale)));
 
     HWND hwnd = CreateWindowExW(
         0,
@@ -118,6 +168,8 @@ int WINAPI WinMain(
         MessageBoxW(nullptr, L"Failed to create window", L"Error", MB_OK | MB_ICONERROR);
         return 1;
     }
+
+    EnableDarkTitleBar(hwnd);
 
     // Create and initialize application
     g_app = std::make_unique<RLA::App>();

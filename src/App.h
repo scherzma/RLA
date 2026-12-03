@@ -31,6 +31,7 @@ public:
 
     // Handle window resize
     void OnResize(int width, int height);
+    void OnDpiChanged(float dpiScale);
     void ReleaseRecordingCursor();
     void OnCaptureEscape();
     void OnCaptureFocusLost();

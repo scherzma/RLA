@@ -13,6 +13,9 @@
 #include <shellapi.h>
 
 namespace RLA {
+namespace {
+float UiScale() { return ImGui::GetFontSize() / 13.0f; }
+} // namespace
 
 App::App() {
     LARGE_INTEGER freq;
@@ -179,6 +182,20 @@ void App::RenderMainWindow() {
         }
         if (ImGui::BeginMenu("View")) {
             ImGui::MenuItem("Show Plot", nullptr, &showPlotWindow_);
+            if (renderer_ && ImGui::BeginMenu("Text size")) {
+                const float current = renderer_->GetFontScale();
+                for (const auto [label, scale] : {
+                    std::pair{"Compact (90%)", 0.90f},
+                    std::pair{"Default (100%)", 1.00f},
+                    std::pair{"Large (115%)", 1.15f},
+                    std::pair{"Larger (130%)", 1.30f},
+                }) {
+                    if (ImGui::MenuItem(label, nullptr, std::abs(current - scale) < 0.02f)) {
+                        renderer_->SetFontScale(scale);
+                    }
+                }
+                ImGui::EndMenu();
+            }
             ImGui::EndMenu();
         }
         ImGui::EndMenuBar();
@@ -206,6 +223,7 @@ void App::RenderMainWindow() {
 
 void App::RenderDevicePanel() {
     ImGui::BeginDisabled(state_ == AppState::Recording);
+    const float labelColumn = ImGui::GetCursorPosX() + ImGui::CalcTextSize("Reference Mouse (A):").x + ImGui::GetStyle().ItemSpacing.x;
 
     // Mouse A
     ImGui::BeginGroup();
@@ -213,8 +231,9 @@ void App::RenderDevicePanel() {
         auto* deviceA = deviceManager_->GetMouseADevice();
         std::string nameA = deviceA ? GetMouseDisplayName(deviceA) : "Not Assigned";
 
-        ImGui::Text("Reference Mouse (A):");
-        ImGui::SameLine();
+        ImGui::AlignTextToFramePadding();
+        ImGui::TextUnformatted("Reference Mouse (A):");
+        ImGui::SameLine(labelColumn);
         ImGui::TextColored(deviceA ? ImVec4(0.2f, 0.8f, 0.2f, 1.0f) : ImVec4(0.8f, 0.2f, 0.2f, 1.0f),
                           "%s", nameA.c_str());
         ImGui::SameLine();
@@ -250,8 +269,9 @@ void App::RenderDevicePanel() {
         auto* deviceB = deviceManager_->GetMouseBDevice();
         std::string nameB = deviceB ? GetMouseDisplayName(deviceB) : "Not Assigned";
 
-        ImGui::Text("Test Mouse (B):     ");
-        ImGui::SameLine();
+        ImGui::AlignTextToFramePadding();
+        ImGui::TextUnformatted("Test Mouse (B):");
+        ImGui::SameLine(labelColumn);
         ImGui::TextColored(deviceB ? ImVec4(0.2f, 0.8f, 0.2f, 1.0f) : ImVec4(0.8f, 0.2f, 0.2f, 1.0f),
                           "%s", nameB.c_str());
         ImGui::SameLine();
@@ -597,7 +617,7 @@ void App::RenderLatencyControls() {
     } else if (!orientationFit_.message.empty()) ImGui::TextDisabled("Mouse angle: %s",orientationFit_.message.c_str());
     if (ImGui::Button("Review / save result")) { showLibrary_=true; libraryPage_=1; }
     if (latencyFit_.valid && dataAgeFit_.valid) {
-        ImGui::SameLine(); ImGui::SetNextItemWidth(160);
+        ImGui::SameLine(); ImGui::SetNextItemWidth(160.0f * UiScale());
         if (ImGui::Combo("Matches", &matchView_, "Data age\0Pipeline\0")) { SelectClosestMatch(); focusLatencyMatch_=true; }
     }
     const auto& shown=MatchFit();
@@ -619,7 +639,7 @@ void App::RenderLatencyControls() {
         ImGui::TextWrapped("Data age keeps counts at their arrival time: when the movement reaches the PC. Pipeline spreads each report over the time since the previous report, so it leaves out the sampling age of about half an interval per mouse. Matches below are from %s.",
             &shown==&dataAgeFit_ ? "Data age" : "Pipeline");
         ImGui::TextUnformatted("Spread describes variation between points, not measurement accuracy. Select a row to view it.");
-        if (ImGui::BeginTable("Matched features", 5, ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY, ImVec2(0, 130))) {
+        if (ImGui::BeginTable("Matched features", 5, ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY | ImGuiTableFlags_BordersInnerV | ImGuiTableFlags_BordersOuterH, ImVec2(0, ImGui::GetTextLineHeightWithSpacing() * 7.5f))) {
             for (const char* label : {"Feature", "A (ms)", "B (ms)", "B-A (ms)", "Shape match"}) ImGui::TableSetupColumn(label);
             ImGui::TableSetupScrollFreeze(0, 1);
             ImGui::TableHeadersRow();
@@ -664,11 +684,11 @@ void App::RenderScaleControls() {
     if (ImGui::Checkbox("Scale B", &enableYScaleB_)) autoScaleMessage_.clear();
     if (enableYScaleB_) {
         ImGui::SameLine();
-        ImGui::SetNextItemWidth(120);
+        ImGui::SetNextItemWidth(120.0f * UiScale());
         if (ImGui::SliderFloat("##YScaleB", &yScaleB_, 0.01f, 100.0f, "x%.3f", ImGuiSliderFlags_Logarithmic))
             autoScaleMessage_.clear();
         ImGui::SameLine();
-        ImGui::SetNextItemWidth(75);
+        ImGui::SetNextItemWidth(75.0f * UiScale());
         if (ImGui::InputFloat("##YScaleBInput", &yScaleB_, 0.0f, 0.0f, "%.3f", ImGuiInputTextFlags_EnterReturnsTrue)) {
             yScaleB_ = std::isfinite(yScaleB_) ? std::clamp(yScaleB_, 0.01f, 100.0f) : 1.0f;
             autoScaleMessage_.clear();
@@ -687,7 +707,7 @@ void App::RenderScaleControls() {
 }
 
 void App::RenderTimingPanel() {
-    ImGui::SetNextItemWidth(155);
+    ImGui::SetNextItemWidth(155.0f * UiScale());
     const char* graphs[] = { "Both graphs", "Intervals only", "Hz only" };
     if (ImGui::Combo("##TimingGraph", &timingGraph_, graphs, 3)) timingFitPending_ = true;
     if (ImGui::IsItemHovered()) ImGui::SetTooltip("Show one graph at full height, or drag the divider between both graphs to resize them.");
@@ -702,13 +722,13 @@ void App::RenderTimingPanel() {
     ImGui::SameLine();
     if (ImGui::Button("Reset timing view")) timingFitPending_ = true;
     if (showTimingSettings_) {
-        ImGui::SetNextItemWidth(180);
+        ImGui::SetNextItemWidth(180.0f * UiScale());
         if (ImGui::SliderFloat("Rate window", &rateWindowMs_, 10.0f, 500.0f, "%.0f ms")) timingDirty_ = true;
         ImGui::SameLine();
         ImGui::Checkbox("Show 1000 / interval Hz", &showInstantHz_);
-        ImGui::SetNextItemWidth(180);
+        ImGui::SetNextItemWidth(180.0f * UiScale());
         ImGui::SliderFloat("Point opacity", &timingRawOpacity_, 0.05f, 1.0f, "%.2f");
-        ImGui::SetNextItemWidth(120);
+        ImGui::SetNextItemWidth(120.0f * UiScale());
         if (ImGui::SliderFloat("Long gap", &timingGapMs_, 2.0f, 1000.0f, "> %.0f ms", ImGuiSliderFlags_Logarithmic)) {
             timingDirty_ = true;
             timingFitPending_ = true;
@@ -829,9 +849,10 @@ void App::RenderTimingPanel() {
 
 void App::RenderPlotPanel() {
     // Plot mode selector
+    ImGui::AlignTextToFramePadding();
     ImGui::Text("Plot Mode:");
     ImGui::SameLine();
-    ImGui::SetNextItemWidth(210);
+    ImGui::SetNextItemWidth(210.0f * UiScale());
     const char* plotModes[] = { "Movement magnitude", "Raw X/Y Deltas", "Event timing / Hz" };
     ImGui::Combo("##PlotMode", &plotMode_, plotModes, 3);
     ImGui::Separator();
@@ -872,11 +893,11 @@ void App::RenderPlotPanel() {
         ImGui::Checkbox("Smoothing", &enableSmoothing_);
         if (enableSmoothing_) {
             ImGui::SameLine();
-            ImGui::SetNextItemWidth(100);
+            ImGui::SetNextItemWidth(100.0f * UiScale());
             const char* modes[] = { "Samples", "Time (ms)" };
             ImGui::Combo("##SmoothMode", &smoothingMode_, modes, 2);
             ImGui::SameLine();
-            ImGui::SetNextItemWidth(80);
+            ImGui::SetNextItemWidth(80.0f * UiScale());
             if (smoothingMode_ == 0) {
                 ImGui::SliderInt("##SmoothSamples", &smoothingSamples_, 2, 50, "%d pts");
             } else {
@@ -887,7 +908,7 @@ void App::RenderPlotPanel() {
         ImGui::Checkbox("Time Binning", &enableTimeBinning_);
         if (enableTimeBinning_) {
             ImGui::SameLine();
-            ImGui::SetNextItemWidth(100);
+            ImGui::SetNextItemWidth(100.0f * UiScale());
             ImGui::SliderFloat("##BinSize", &timeBinMs_, 0.1f, 50.0f, "%.1f ms", ImGuiSliderFlags_Logarithmic);
             ImGui::SameLine();
             if (ImGui::Checkbox("Weight by time", &timeWeightedBins_)) autoScaleMessage_.clear();
@@ -903,7 +924,7 @@ void App::RenderPlotPanel() {
         ImGui::Checkbox("Fill Gaps", &enableGapInterpolation_);
         if (enableGapInterpolation_) {
             ImGui::SameLine();
-            ImGui::SetNextItemWidth(100);
+            ImGui::SetNextItemWidth(100.0f * UiScale());
             ImGui::SliderFloat("##GapThreshold", &gapThresholdMs_, 1.0f, 20.0f, "%.1f ms");
             ImGui::SameLine();
             ImGui::TextDisabled("(?)");
@@ -916,7 +937,7 @@ void App::RenderPlotPanel() {
         ImGui::Checkbox("Show Markers", &showDataPointMarkers_);
         if (showDataPointMarkers_) {
             ImGui::SameLine();
-            ImGui::SetNextItemWidth(60);
+            ImGui::SetNextItemWidth(60.0f * UiScale());
             ImGui::SliderFloat("##MarkerSize", &markerSize_, 1.0f, 8.0f, "%.0f px");
         }
 
@@ -983,9 +1004,10 @@ void App::RenderPlotPanel() {
                     const auto limits=ImPlot::GetPlotLimits();
                     const double y=limits.Y.Max-0.18*limits.Y.Size();
                     if (match.timeA>=limits.X.Min && match.timeA<=limits.X.Max && match.timeB>=limits.X.Min && match.timeB<=limits.X.Max) {
-                        ImPlot::Annotation(match.timeA,y,aColor,ImVec2(-65,-30),true,"A %.3f ms",match.timeA);
-                        ImPlot::Annotation(match.timeB,y,bColor,ImVec2(65,-30),true,"B %.3f ms",match.timeB);
-                        ImPlot::Annotation((match.timeA+match.timeB)*0.5,y,ImVec4(1,0.9f,0.45f,1),ImVec2(0,20),true,"B-A %+.3f ms",match.differenceMs);
+                        const float s = UiScale();
+                        ImPlot::Annotation(match.timeA,y,aColor,ImVec2(-65*s,-30*s),true,"A %.3f ms",match.timeA);
+                        ImPlot::Annotation(match.timeB,y,bColor,ImVec2(65*s,-30*s),true,"B %.3f ms",match.timeB);
+                        ImPlot::Annotation((match.timeA+match.timeB)*0.5,y,ImVec4(1,0.9f,0.45f,1),ImVec2(0,20*s),true,"B-A %+.3f ms",match.differenceMs);
                         auto* draw=ImPlot::GetPlotDrawList();
                         draw->AddLine(ImPlot::PlotToPixels(match.timeA,y),ImPlot::PlotToPixels(match.timeB,y),IM_COL32(255,230,115,255),3.0f);
                     }
@@ -1000,11 +1022,11 @@ void App::RenderPlotPanel() {
         ImGui::Checkbox("Smoothing", &enableSmoothing_);
         if (enableSmoothing_) {
             ImGui::SameLine();
-            ImGui::SetNextItemWidth(100);
+            ImGui::SetNextItemWidth(100.0f * UiScale());
             const char* modes[] = { "Samples", "Time (ms)" };
             ImGui::Combo("##SmoothModeXY", &smoothingMode_, modes, 2);
             ImGui::SameLine();
-            ImGui::SetNextItemWidth(80);
+            ImGui::SetNextItemWidth(80.0f * UiScale());
             if (smoothingMode_ == 0) {
                 ImGui::SliderInt("##SmoothSamplesXY", &smoothingSamples_, 2, 50, "%d pts");
             } else {
@@ -1015,7 +1037,7 @@ void App::RenderPlotPanel() {
         ImGui::Checkbox("Time Binning", &enableTimeBinning_);
         if (enableTimeBinning_) {
             ImGui::SameLine();
-            ImGui::SetNextItemWidth(100);
+            ImGui::SetNextItemWidth(100.0f * UiScale());
             ImGui::SliderFloat("##BinSizeXY", &timeBinMs_, 0.1f, 50.0f, "%.1f ms", ImGuiSliderFlags_Logarithmic);
             ImGui::SameLine();
             if (ImGui::Checkbox("Weight by time", &timeWeightedBins_)) autoScaleMessage_.clear();
@@ -1031,7 +1053,7 @@ void App::RenderPlotPanel() {
         ImGui::Checkbox("Fill Gaps", &enableGapInterpolation_);
         if (enableGapInterpolation_) {
             ImGui::SameLine();
-            ImGui::SetNextItemWidth(100);
+            ImGui::SetNextItemWidth(100.0f * UiScale());
             ImGui::SliderFloat("##GapThresholdXY", &gapThresholdMs_, 1.0f, 20.0f, "%.1f ms");
         }
 
@@ -1039,7 +1061,7 @@ void App::RenderPlotPanel() {
         ImGui::Checkbox("Show Markers", &showDataPointMarkers_);
         if (showDataPointMarkers_) {
             ImGui::SameLine();
-            ImGui::SetNextItemWidth(60);
+            ImGui::SetNextItemWidth(60.0f * UiScale());
             ImGui::SliderFloat("##MarkerSizeXY", &markerSize_, 1.0f, 8.0f, "%.0f px");
         }
 
@@ -1363,6 +1385,12 @@ void App::ReleaseRecordingCursor() {
 void App::OnResize(int width, int height) {
     if (renderer_) {
         renderer_->OnResize(width, height);
+    }
+}
+
+void App::OnDpiChanged(float dpiScale) {
+    if (renderer_) {
+        renderer_->OnDpiChanged(dpiScale);
     }
 }
 

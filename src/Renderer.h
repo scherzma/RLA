@@ -28,6 +28,13 @@ public:
     // Handle window resize
     void OnResize(int width, int height);
 
+    // Handle display DPI or user text scale changes (applied safely between frames)
+    void OnDpiChanged(float dpiScale);
+    void SetFontScale(float fontScale);
+    float GetDpiScale() const { return dpiScale_; }
+    float GetFontScale() const { return fontScale_; }
+    bool HasCustomFont() const { return hasCustomFont_; }
+
     // Check if initialized
     bool IsInitialized() const { return initialized_; }
 
@@ -40,9 +47,11 @@ private:
     bool CreateRenderTarget();
     void CleanupRenderTarget();
     bool InitializeImGui(HWND hwnd);
+    void ApplyStyleAndFont(float dpiScale, float fontScale, bool rebuildBackend);
 
     HWND hwnd_ = nullptr;
     bool initialized_ = false;
+    bool hasCustomFont_ = false;
 
     // DirectX 11 resources
     ID3D11Device* device_ = nullptr;
@@ -53,6 +62,10 @@ private:
     int width_ = 0;
     int height_ = 0;
     int pendingWidth_ = 0, pendingHeight_ = 0;
+    float dpiScale_ = 1.0f;
+    float fontScale_ = 1.0f;
+    float pendingDpiScale_ = 0.0f;
+    float pendingFontScale_ = 0.0f;
     HRESULT lastPresent_ = S_OK;
 };
 

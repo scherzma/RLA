@@ -56,13 +56,19 @@ struct RendererRegressionAccess {
         Check(window!=nullptr,"Renderer test window must initialize");
         {
             Renderer renderer; Check(renderer.Initialize(window,640,480),"Native renderer must initialize");
+            Check(renderer.HasCustomFont(),"Renderer must load a smooth TrueType UI font on Windows");
             ImGui::GetIO().IniFilename=nullptr;
             for (int frame=0;frame<12;++frame) {
                 const int previous=renderer.width_, width=frame%2 ? 800 : 640;
                 renderer.OnResize(width+20,480); renderer.OnResize(width,480);
                 Check(renderer.width_==previous && renderer.pendingWidth_==width,"Resize notifications must defer and coalesce graphics work");
+                if (frame==4) renderer.OnDpiChanged(1.5f);
+                if (frame==6) renderer.SetFontScale(1.15f);
+                if (frame==8) { renderer.OnDpiChanged(1.0f); renderer.SetFontScale(1.0f); }
                 renderer.BeginFrame();
                 Check(renderer.width_==width && renderer.renderTargetView_,"Frame boundary must apply the pending resize");
+                if (frame==4) Check(std::abs(renderer.GetDpiScale()-1.5f)<1e-3f && ImGui::GetFontSize()>20.0f,"DPI change must rebuild scaled UI font cleanly");
+                if (frame==6) Check(std::abs(renderer.GetFontScale()-1.15f)<1e-3f,"Text size scale must apply between frames");
                 ImGui::Begin("Render check"); ImGui::TextUnformatted("Frame"); ImGui::End(); renderer.EndFrame();
                 Check(SUCCEEDED(renderer.lastPresent_) || renderer.lastPresent_==DXGI_ERROR_WAS_STILL_DRAWING,"Nonblocking presentation must be supported by the swap chain");
             }
