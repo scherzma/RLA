@@ -1,4 +1,5 @@
 #include "App.h"
+#include "Ui.h"
 #include <imgui.h>
 #include <algorithm>
 #include <cctype>
@@ -16,11 +17,8 @@ std::string PersistLibrary(const MouseLibrary& library, const std::filesystem::p
         try {
             const auto target=path.parent_path()/L"Runs"/(MouseLibrary::RecordingKey(run)+".json");
             std::filesystem::create_directories(target.parent_path());
-            auto temporary=target; temporary+=L".part";
             DataStore store;
-            if (!store.SaveToJson(temporary,run,{},L"Reference",L"Test")) return store.GetLastError();
-            if (!MoveFileExW(temporary.c_str(),target.c_str(),MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH))
-                return "Could not keep the comparison recording.";
+            if (!store.SaveToJson(target,run,{},L"Reference",L"Test")) return store.GetLastError();
         } catch (const std::exception& e) { return e.what(); }
     }
     return library.Save(path);
@@ -35,14 +33,15 @@ struct LibraryView {
     std::string hoverMouse, hoverSetup, pinnedMouse;
     std::string nextMouse, nextSetup;
     char filter[128]{};
+    bool keepReference = true;
     int lastFrame = -1;
 } libraryView;
 
 float UiScale() { return ImGui::GetFontSize() / 13.0f; }
 float ColumnWidth(const char* header, float minBasePx, const char* sampleText = nullptr) {
     const float scale = UiScale();
-    const float pad = ImGui::GetStyle().CellPadding.x * 2.0f + 8.0f * scale;
-    float width = (std::max)(minBasePx * scale, ImGui::CalcTextSize(header).x + pad);
+    const float pad = 4.0f * scale;
+    float width = (std::max)(minBasePx * Ui::Em() / 16.0f, ImGui::CalcTextSize(header).x + pad);
     if (sampleText) width = (std::max)(width, ImGui::CalcTextSize(sampleText).x + ImGui::GetStyle().FramePadding.x * 2.0f + pad);
     return width;
 }
@@ -130,17 +129,24 @@ void FinishLibraryView(const MouseLibrary& library) {
 }
 const ImVec4 HighlightText{0.55f,0.78f,1.0f,1.0f};
 
-void RenderLibraryFilterBar(const MouseLibrary& library) {
-    ImGui::SetNextItemWidth(300.0f * UiScale());
-    ImGui::InputTextWithHint("##Library filter","Filter (e.g. miao 2000, wired, notes)...",libraryView.filter,sizeof(libraryView.filter));
+void RenderLibraryFilterBar(const MouseLibrary& library, bool ranking = false) {
+    ImGui::SetNextItemWidth((std::min)(Ui::Em(19), ImGui::GetContentRegionAvail().x - Ui::Em(4)));
+    ImGui::InputTextWithHint("##Library filter","Filter by mouse, connection, Hz or notes",libraryView.filter,sizeof(libraryView.filter));
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Match all words in a setup, for example wireless 2000.");
     if (FilterActive()) {
         ImGui::SameLine();
         if (ImGui::SmallButton("Clear")) libraryView.filter[0]='\0';
+        if (ranking) {
+            Ui::NextCheckbox("Keep reference row");
+            ImGui::Checkbox("Keep reference row", &libraryView.keepReference);
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("Show the reference even when it does not match the filter.\nHiding the row keeps the same reference and places.");
+        }
     }
-    ImGui::SameLine();
+    const auto totals = std::format("{} mice    /    {} setups    /    {} saved results",
+        library.Mice().size(), library.Setups().size(), library.Comparisons().size());
+    Ui::ContinueRow(ImGui::CalcTextSize(totals.c_str()).x);
     ImGui::AlignTextToFramePadding();
-    ImGui::TextDisabled("%zu mice | %zu setups | %zu saved results",
-        library.Mice().size(),library.Setups().size(),library.Comparisons().size());
+    ImGui::TextDisabled("%s", totals.c_str());
     if (const auto* pinned=library.FindMouse(libraryView.pinnedMouse)) {
         ImGui::TextColored(HighlightText,"Pinned: %s (%zu setups)",pinned->name.c_str(),SetupCountOf(library,pinned->id));
         ImGui::SameLine();
@@ -196,7 +202,8 @@ void App::DetectLiveRates() {
             [](const MouseEvent& event,int64_t time) { return event.timestamp<time; });
         // Bounded work, once per second. Never create library entries during capture.
         if (events.end()-begin>64000) begin=events.end()-64000;
-        mouse.pollingHz=(std::max)(mouse.pollingHz,MouseLibrary::DetectRate(std::vector<MouseEvent>(begin,events.end()),frequency));
+        const std::span<const MouseEvent> recent(begin, events.end());
+        mouse.pollingHz = (std::max)(mouse.pollingHz, MouseLibrary::DetectRate(recent, frequency));
     };
     detect(currentSession_.mouseA,currentSession_.eventsA);
     detect(currentSession_.mouseB,currentSession_.eventsB);
@@ -222,8 +229,8 @@ void App::SaveComparison() {
     try {
         DetectSessionRates();
         // Each result has its own method id, so re-analysing a saved run fills both.
-        const bool pipeline=latencyFit_.valid && mouseLibrary_.AddComparison(currentSession_,latencyFit_,LatencyMethod::Pipeline);
-        const bool dataAge=dataAgeFit_.valid && mouseLibrary_.AddComparison(currentSession_,dataAgeFit_,LatencyMethod::DataAge);
+        const bool pipeline=latencyFit_.valid && mouseLibrary_.AddComparison(currentSession_,latencyFit_,LatencyMethod::Pipeline,&orientationFit_);
+        const bool dataAge=dataAgeFit_.valid && mouseLibrary_.AddComparison(currentSession_,dataAgeFit_,LatencyMethod::DataAge,&orientationFit_);
         if (!pipeline && !dataAge) {
             comparisonMessage_="Link both mice and record steady movement to detect Hz. A valid latency result is also required."; return;
         }
@@ -243,7 +250,8 @@ bool App::SetupCombo(const char* label,std::string& selection,bool identityOnly)
         return (mouse ? mouse->name : std::string("Unknown"))+" / "+setup->connection+(setup->label.empty() ? "" : " / "+setup->label);
     };
     bool changed=false;
-    ImGui::SetNextItemWidth((std::min)(420.0f * UiScale(), ImGui::GetContentRegionAvail().x * 0.65f));
+    const float room = ImGui::GetContentRegionAvail().x - ImGui::CalcTextSize(label).x - ImGui::GetStyle().ItemInnerSpacing.x;
+    ImGui::SetNextItemWidth(std::clamp(room, Ui::Em(5), Ui::Em(25)));
     if (ImGui::BeginCombo(label,display(selection).c_str())) {
         if (ImGui::Selectable("Not linked",selection.empty())) { selection.clear(); changed=true; }
         std::set<std::tuple<std::string,std::string,std::string>> identities;
@@ -262,7 +270,7 @@ bool App::SetupCombo(const char* label,std::string& selection,bool identityOnly)
 }
 void App::RenderDeviceBinding(const char* label,const MouseDevice* device) {
     ImGui::PushID(label);
-    ImGui::Text("%s: %s",label,device ? GetMouseDisplayName(device).c_str() : "Not assigned");
+    ImGui::TextWrapped("%s: %s",label,device ? GetMouseDisplayName(device).c_str() : "Not assigned");
     const auto key=device ? MouseLibrary::DeviceKey(device->path) : "";
     auto selected=mouseLibrary_.BoundSetup(key);
     ImGui::BeginDisabled(key.empty() || state_==AppState::Recording || libraryReadOnly_);
@@ -273,10 +281,11 @@ void App::RenderDeviceBinding(const char* label,const MouseDevice* device) {
         editMouse_.clear(); mouseName_[0]='\0'; setupLabel_[0]='\0';
         ImGui::OpenPopup("Link this device");
     }
+    ImGui::SetNextWindowSize(ImVec2((std::min)(Ui::Em(32), ImGui::GetIO().DisplaySize.x * 0.94f), 0));
     if (ImGui::BeginPopup("Link this device")) {
         ImGui::TextUnformatted("Save this device as");
         const auto* mouse=mouseLibrary_.FindMouse(editMouse_);
-        ImGui::SetNextItemWidth(300.0f * UiScale());
+        ImGui::SetNextItemWidth((std::min)(Ui::Em(21), ImGui::GetContentRegionAvail().x * 0.75f));
         if (ImGui::BeginCombo("Mouse",mouse ? mouse->name.c_str() : "New mouse")) {
             if (ImGui::Selectable("New mouse",editMouse_.empty())) editMouse_.clear();
             for (const auto& entry : mouseLibrary_.Mice()) {
@@ -286,15 +295,15 @@ void App::RenderDeviceBinding(const char* label,const MouseDevice* device) {
             }
             ImGui::EndCombo();
         }
-        if (editMouse_.empty()) { ImGui::SetNextItemWidth(300.0f * UiScale()); ImGui::InputText("Name",mouseName_,sizeof(mouseName_)); }
+        if (editMouse_.empty()) { ImGui::SetNextItemWidth((std::min)(Ui::Em(21), ImGui::GetContentRegionAvail().x * 0.75f)); ImGui::InputText("Name",mouseName_,sizeof(mouseName_)); }
         const char* connections[]={"Wired","Wireless","Bluetooth","Other"};
         ImGui::SetNextItemWidth(180.0f * UiScale()); ImGui::Combo("Connection",&connectionIndex_,connections,4);
         ImGui::TextUnformatted("Polling rate: detected automatically during recording");
         if (ImGui::TreeNode("Optional settings")) {
-            ImGui::SetNextItemWidth(300.0f * UiScale()); ImGui::InputText("Notes",setupLabel_,sizeof(setupLabel_));
+            ImGui::SetNextItemWidth((std::min)(Ui::Em(21), ImGui::GetContentRegionAvail().x * 0.75f)); ImGui::InputText("Notes",setupLabel_,sizeof(setupLabel_));
             ImGui::TreePop();
         }
-        ImGui::TextUnformatted("For another connection, select the same mouse name above.");
+        ImGui::TextWrapped("For another connection, select the same mouse name above.");
         ImGui::BeginDisabled((editMouse_.empty() && mouseName_[0]=='\0'));
         if (ImGui::Button("Save and link device")) {
             try {
@@ -314,8 +323,8 @@ void App::OpenRankedRun(const std::string& key) {
     if (state_==AppState::Recording || key.size()!=64) return;
     auto session=dataStore_->LoadFromJson(libraryPath_.parent_path()/L"Runs"/(key+".json"));
     if (!session) { libraryMessage_="Could not open run: "+dataStore_->GetLastError(); return; }
-    currentSession_=std::move(*session); RebuildPlotData(); analysisResult_={}; TransitionTo(AppState::Ready);
-    showLibrary_=false; statusMessage_="Saved comparison loaded.";
+    ShowRecording(std::move(*session));
+    statusMessage_="Saved comparison loaded.";
 }
 
 void App::StepAngleBackfill() {
@@ -335,6 +344,8 @@ void App::StepAngleBackfill() {
 void App::RenderPlacement(bool dataAgeView) {
     StepAngleBackfill();
     if (!ImGui::CollapsingHeader("Mouse placement")) return;
+    const bool limited = rankingFilter_.mode != RankingFilter::All;
+    if (limited) ImGui::TextWrapped("This table shows all enabled runs. The run limit applies only to the ranking.");
     ImGui::TextWrapped("How the two mice sit in your hand shifts the result a little: the hand also rotates, so two mice side by side "
         "do not turn around at exactly the same moment. RLA tells placements apart by the angle between the two sensors. "
         "When a pair has runs in both placements, the corrected result is the average of the two, which cancels the shift. "
@@ -417,7 +428,7 @@ void App::RenderPlacement(bool dataAgeView) {
             ImGui::TableNextColumn();
             if (row->balanced) {
                 ImGui::TextUnformatted(verdict(first,second,row->balancedMs).c_str());
-                ImGui::TextDisabled(placementCorrection_ ? "used in the ranking" : "ranking uses all runs");
+                if (!limited) ImGui::TextDisabled(placementCorrection_ ? "used in the ranking" : "ranking uses all runs");
             } else {
                 ImGui::TextDisabled("needs runs in both placements");
                 if (ImGui::IsItemHovered()) ImGui::SetTooltip("Swap the positions of the two mice and record again.");
@@ -434,7 +445,7 @@ void App::RenderLibraryDelete() {
     if (deleteKind_.empty()) return;
     ImGui::OpenPopup("Delete from library?");
     if (ImGui::BeginPopupModal("Delete from library?",nullptr,ImGuiWindowFlags_AlwaysAutoResize)) {
-        ImGui::PushTextWrapPos(600.0f * UiScale());
+        ImGui::PushTextWrapPos((std::min)(Ui::Em(35), ImGui::GetIO().DisplaySize.x * 0.85f));
         ImGui::TextWrapped("Delete %s: %s?",deleteKind_.c_str(),deleteLabel_.c_str());
         if (deleteKind_=="mouse") ImGui::TextWrapped("This removes all setups, device links, and ranking results for this mouse.");
         else if (deleteKind_=="setup") ImGui::TextWrapped("This also removes its device links and related ranking results.");
@@ -462,22 +473,40 @@ void App::RenderLibraryDelete() {
 void App::RenderMouseLibrary() {
     BeginLibraryView();
     RenderLibraryDelete();
-    if (libraryPage_==0) ImGui::TextWrapped("Save one name per mouse. Add wired or wireless setups under that name. Polling rate is detected automatically during recording.");
-    if (libraryMessage_!="Mouse library saved." && libraryMessage_!="Saving mouse library...") ImGui::TextWrapped("%s",libraryMessage_.c_str());
+    Ui::PushHeading();
+    ImGui::TextUnformatted(libraryPage_ == 0 ? "Mouse library" : "Relative latency ranking");
+    ImGui::PopFont();
+    if (!libraryMessage_.empty() && libraryMessage_!="Mouse library saved." && libraryMessage_!="Saving mouse library...")
+        ImGui::TextWrapped("%s",libraryMessage_.c_str());
     if (librarySaveFailed_ && ImGui::Button("Retry saving")) librarySaveFailed_=false;
-    if (libraryPage_==0) {
+    if (libraryPage_ == 0) RenderProfiles();
+    else RenderRankings();
+    FinishLibraryView(mouseLibrary_);
+}
+
+void App::RenderProfiles() {
+    ImGui::TextWrapped("Keep one profile per mouse. Add a setup for each connection. RLA detects the polling rate as you record.");
     ImGui::BeginDisabled(libraryReadOnly_);
-    ImGui::SeparatorText("Name and link your mice");
-    RenderDeviceBinding("Reference A",deviceManager_->GetMouseADevice());
-    RenderDeviceBinding("Test B",deviceManager_->GetMouseBDevice());
-    ImGui::TextWrapped("Choose a saved setup, or use New mouse or connection. RLA remembers the link.");
+    const auto* deviceA = deviceManager_->GetMouseADevice();
+    const auto* deviceB = deviceManager_->GetMouseBDevice();
+    if (deviceA || deviceB) {
+        if (ImGui::CollapsingHeader("Link assigned mice", ImGuiTreeNodeFlags_DefaultOpen)) {
+            if (deviceA) RenderDeviceBinding("Reference A", deviceA);
+            if (deviceB) RenderDeviceBinding("Test B", deviceB);
+        }
+    } else {
+        if (ImGui::Button("Assign mice")) { showDevices_ = true; showLibrary_ = false; }
+        Ui::ContinueRow(Ui::Em(18));
+        ImGui::AlignTextToFramePadding();
+        ImGui::TextDisabled("Assign a mouse to link it to a profile.");
+    }
     if (ImGui::CollapsingHeader("Create or edit a mouse profile")) {
         auto edit=[&](auto action) {
             try { action(); LibraryChanged(); } catch (const std::exception& e) { libraryMessage_=e.what(); }
         };
         {
             const auto* selected=mouseLibrary_.FindMouse(editMouse_);
-            ImGui::SetNextItemWidth(280.0f * UiScale());
+            ImGui::SetNextItemWidth((std::min)(Ui::Em(20), ImGui::GetContentRegionAvail().x * 0.62f));
             if (ImGui::BeginCombo("Mouse profile",selected ? selected->name.c_str() : "Select or create")) {
                 for (const auto& mouse : mouseLibrary_.Mice()) {
                     ImGui::PushID(mouse.id.c_str());
@@ -486,16 +515,16 @@ void App::RenderMouseLibrary() {
                 }
                 ImGui::EndCombo();
             }
-            ImGui::SetNextItemWidth(280.0f * UiScale()); ImGui::InputText("Mouse name",mouseName_,sizeof(mouseName_));
+            ImGui::SetNextItemWidth((std::min)(Ui::Em(20), ImGui::GetContentRegionAvail().x * 0.62f)); ImGui::InputText("Mouse name",mouseName_,sizeof(mouseName_));
             ImGui::BeginDisabled(mouseName_[0]=='\0');
             if (ImGui::Button("Add mouse")) edit([&] { editMouse_=mouseLibrary_.AddMouse(mouseName_); });
-            ImGui::SameLine(); ImGui::BeginDisabled(!mouseLibrary_.FindMouse(editMouse_));
+            Ui::NextButton("Rename mouse"); ImGui::BeginDisabled(!mouseLibrary_.FindMouse(editMouse_));
             if (ImGui::Button("Rename mouse")) edit([&] { mouseLibrary_.RenameMouse(editMouse_,mouseName_); });
             ImGui::EndDisabled(); ImGui::EndDisabled();
             const char* connections[]={"Wired","Wireless","Bluetooth","Other"};
             ImGui::SetNextItemWidth(130.0f * UiScale()); ImGui::Combo("Connection",&connectionIndex_,connections,4);
             ImGui::TextDisabled("Hz is detected from movement during recording.");
-            ImGui::SetNextItemWidth(420.0f * UiScale()); ImGui::InputText("Setup notes",setupLabel_,sizeof(setupLabel_));
+            ImGui::SetNextItemWidth((std::min)(Ui::Em(25), ImGui::GetContentRegionAvail().x * 0.7f)); ImGui::InputText("Setup notes",setupLabel_,sizeof(setupLabel_));
             if (ImGui::IsItemHovered()) ImGui::SetTooltip("For example: performance mode, firmware, or receiver placement.\nUse a separate setup label when you want to compare these settings.");
             ImGui::BeginDisabled(!mouseLibrary_.FindMouse(editMouse_));
             if (ImGui::Button("Add setup to selected mouse")) {
@@ -507,7 +536,7 @@ void App::RenderMouseLibrary() {
                 if (const auto* setup=mouseLibrary_.FindSetup(editSetup_)) { setupParent_=setup->mouseId; FillText(setupLabel_,sizeof(setupLabel_),setup->label); }
             }
             const auto* parent=mouseLibrary_.FindMouse(setupParent_);
-            ImGui::SetNextItemWidth(280.0f * UiScale());
+            ImGui::SetNextItemWidth((std::min)(Ui::Em(20), ImGui::GetContentRegionAvail().x * 0.62f));
             if (ImGui::BeginCombo("Link setup to mouse",parent ? parent->name.c_str() : "Select mouse")) {
                 for (const auto& mouse : mouseLibrary_.Mice()) {
                     ImGui::PushID(mouse.id.c_str());
@@ -527,125 +556,203 @@ void App::RenderMouseLibrary() {
     ImGui::EndDisabled();
     ImGui::SeparatorText("Saved mice and setups");
     RenderLibraryFilterBar(mouseLibrary_);
-    ImGui::TextDisabled("Hover a mouse or setup: all setups of that mouse are highlighted, here and in the rankings. Click a setup to pin.");
-    size_t shownMice=0;
-    for (const auto& mouse : mouseLibrary_.Mice()) {
-        const bool mouseMatches=MatchesFilter(mouse.name,libraryView.filter);
-        bool anySetup=false;
-        for (const auto& setup : mouseLibrary_.Setups())
-            if (setup.mouseId==mouse.id && (mouseMatches || SetupMatches(mouseLibrary_,setup.id))) anySetup=true;
-        if (FilterActive() && !mouseMatches && !anySetup) continue;
-        ++shownMice;
-        const bool lit=HighlightMouse(mouseLibrary_)==mouse.id;
-        ImGui::PushID(mouse.id.c_str());
-        if (lit) ImGui::PushStyleColor(ImGuiCol_Text,HighlightText);
-        const bool expanded=ImGui::TreeNodeEx("Setups",ImGuiTreeNodeFlags_DefaultOpen,"%s",mouse.name.c_str());
-        if (lit) ImGui::PopStyleColor();
-        WatchMouseHover(mouse.id);
-        ImGui::SameLine();
-        ImGui::BeginDisabled(libraryReadOnly_ || state_==AppState::Recording);
-        if (SmallDeleteButton("Delete mouse")) { deleteKind_="mouse"; deleteId_=mouse.id; deleteLabel_=mouse.name; }
-        ImGui::EndDisabled();
-        if (expanded) {
-            for (const auto& setup : mouseLibrary_.Setups()) if (setup.mouseId==mouse.id) {
-                if (FilterActive() && !mouseMatches && !SetupMatches(mouseLibrary_,setup.id)) continue;
-                ImGui::PushID(setup.id.c_str());
-                const auto label=mouseLibrary_.Label(setup.id);
-                if (lit) ImGui::PushStyleColor(ImGuiCol_Text,HighlightText);
-                if (ImGui::Selectable(label.c_str(),false,0,ImVec2(ImGui::CalcTextSize(label.c_str()).x,0))) TogglePin(mouseLibrary_,setup.id);
-                if (lit) ImGui::PopStyleColor();
-                WatchHover(mouseLibrary_,setup.id);
-                ImGui::SameLine();
-                ImGui::BeginDisabled(libraryReadOnly_ || state_==AppState::Recording);
-                if (SmallDeleteButton("Delete setup")) { deleteKind_="setup"; deleteId_=setup.id; deleteLabel_=label; }
-                ImGui::EndDisabled();
-                ImGui::PopID();
+    if (mouseLibrary_.Mice().empty()) ImGui::TextWrapped("No profiles yet. Assign a mouse or create a profile above.");
+    else ImGui::TextDisabled("Select a connection to highlight its mouse in both tabs.");
+    size_t shownMice = 0;
+    const auto tableFlags = ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersOuterH;
+    if (!mouseLibrary_.Mice().empty() && ImGui::BeginTable("Profiles", 4, tableFlags)) {
+        ImGui::TableSetupColumn("Mouse / connection", ImGuiTableColumnFlags_WidthStretch, 1.25f);
+        ImGui::TableSetupColumn("Rate", ImGuiTableColumnFlags_WidthFixed, Ui::Em(5));
+        ImGui::TableSetupColumn("Notes", ImGuiTableColumnFlags_WidthStretch);
+        ImGui::TableSetupColumn("Manage", ImGuiTableColumnFlags_WidthFixed, Ui::ButtonWidth("Delete mouse"));
+        ImGui::TableHeadersRow();
+        for (const auto& mouse : mouseLibrary_.Mice()) {
+            const bool mouseMatches = MatchesFilter(mouse.name, libraryView.filter);
+            const auto matches = [&](const auto& setup) {
+                return setup.mouseId == mouse.id && (mouseMatches || SetupMatches(mouseLibrary_, setup.id));
+            };
+            const auto& setups = mouseLibrary_.Setups();
+            if (FilterActive() && !mouseMatches && std::none_of(setups.begin(), setups.end(), matches)) continue;
+            ++shownMice;
+            const bool lit = HighlightMouse(mouseLibrary_) == mouse.id;
+            ImGui::PushID(mouse.id.c_str());
+            ImGui::TableNextRow();
+            ImGui::TableNextColumn();
+            if (lit) ImGui::PushStyleColor(ImGuiCol_Text, HighlightText);
+            const bool expanded = ImGui::TreeNodeEx("Setups", ImGuiTreeNodeFlags_DefaultOpen, "%s", mouse.name.c_str());
+            if (lit) ImGui::PopStyleColor();
+            WatchMouseHover(mouse.id);
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", mouse.name.c_str());
+            ImGui::TableSetColumnIndex(3);
+            ImGui::BeginDisabled(libraryReadOnly_ || state_ == AppState::Recording);
+            if (SmallDeleteButton("Delete mouse")) { deleteKind_ = "mouse"; deleteId_ = mouse.id; deleteLabel_ = mouse.name; }
+            ImGui::EndDisabled();
+            if (expanded) {
+                for (const auto& setup : setups) {
+                    if (!matches(setup)) continue;
+                    ImGui::PushID(setup.id.c_str());
+                    ImGui::TableNextRow();
+                    PaintRow(mouseLibrary_, setup.id);
+                    ImGui::TableNextColumn();
+                    if (ImGui::Selectable(setup.connection.c_str())) TogglePin(mouseLibrary_, setup.id);
+                    WatchHover(mouseLibrary_, setup.id);
+                    if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", mouseLibrary_.Label(setup.id).c_str());
+                    ImGui::TableNextColumn();
+                    if (setup.pollingHz) ImGui::Text("%d Hz", setup.pollingHz);
+                    else ImGui::TextDisabled("Unknown");
+                    WatchHover(mouseLibrary_, setup.id);
+                    ImGui::TableNextColumn();
+                    Ui::FitText(setup.label);
+                    WatchHover(mouseLibrary_, setup.id);
+                    ImGui::TableNextColumn();
+                    ImGui::BeginDisabled(libraryReadOnly_ || state_ == AppState::Recording);
+                    if (SmallDeleteButton("Delete setup")) {
+                        deleteKind_ = "setup";
+                        deleteId_ = setup.id;
+                        deleteLabel_ = mouseLibrary_.Label(setup.id);
+                    }
+                    ImGui::EndDisabled();
+                    ImGui::PopID();
+                }
+                ImGui::TreePop();
             }
-            ImGui::TreePop();
+            ImGui::PopID();
         }
-        ImGui::PopID();
+        ImGui::EndTable();
     }
     if (FilterActive() && !shownMice) ImGui::TextDisabled("No mice or setups match the filter.");
     ImGui::SeparatorText("After recording");
     ImGui::BeginDisabled(libraryReadOnly_);
-    if (ImGui::Checkbox("Analyze and add valid results to rankings automatically",&mouseLibrary_.autoRank)) LibraryChanged();
+    if (ImGui::Checkbox("Analyze and rank valid results automatically",&mouseLibrary_.autoRank)) LibraryChanged();
     ImGui::EndDisabled();
-    ImGui::TextWrapped("Move both mice together through several smooth back-and-forth cycles. Click or press Esc to stop raw capture. Each completed recording is saved automatically.");
-    if (ImGui::Button("Continue to recording")) showLibrary_=false;
-    FinishLibraryView(mouseLibrary_);
-    return;
-    }
-    ImGui::BeginDisabled(libraryReadOnly_);
-    ImGui::SeparatorText("Latest recording");
-    if (!latencyFit_.valid && !dataAgeFit_.valid) {
-        ImGui::TextWrapped("Analyze a recording with both mice before adding a result.");
-        if (ImGui::Button("Go to analysis")) showLibrary_=false;
-    } else {
-        for (const auto* fit : {&dataAgeFit_,&latencyFit_}) {
-            const char* label=fit==&latencyFit_ ? "Pipeline (time-weighted)" : "Data age (arrival time)";
-            if (fit->valid) ImGui::TextWrapped("%s: %s",label,GetLatencySummary(*fit).c_str());
-            else ImGui::TextDisabled("%s: failed its checks.",label);
+    ImGui::TextWrapped("RLA saves each completed recording automatically.");
+}
+
+void App::RenderRankings() {
+    const bool hasRecording = !currentSession_.eventsA.empty() || !currentSession_.eventsB.empty();
+    const bool hasResult = latencyFit_.valid || dataAgeFit_.valid;
+    if (hasResult) RenderLatencyResults();
+    if (reviewResult_ && hasRecording) ImGui::SetNextItemOpen(true);
+    if (hasRecording && ImGui::CollapsingHeader("Check recording labels and save result")) {
+        if (reviewResult_) ImGui::SetScrollHereY(0.0f);
+        if (!hasResult && ImGui::Button("Go to analysis")) {
+            showLibrary_ = false;
+            showPlotWindow_ = true;
+            plotMode_ = 0;
         }
-    }
-    if ((!currentSession_.eventsA.empty() || !currentSession_.eventsB.empty()) && ImGui::CollapsingHeader("Check recording labels and save result",ImGuiTreeNodeFlags_DefaultOpen)) {
-        ImGui::BeginDisabled(state_==AppState::Recording);
+        ImGui::BeginDisabled(libraryReadOnly_ || state_==AppState::Recording);
         auto a=currentSession_.mouseA.setupId,b=currentSession_.mouseB.setupId;
         if (SetupCombo("Recorded A",a,true)) { currentSession_.mouseA=mouseLibrary_.Identity(a,currentSession_.mouseA.devicePath); DetectSessionRates(); }
         if (SetupCombo("Recorded B",b,true)) { currentSession_.mouseB=mouseLibrary_.Identity(b,currentSession_.mouseB.devicePath); DetectSessionRates(); }
         ImGui::Text("Highest detected Hz: A %s | B %s", currentSession_.mouseA.pollingHz ? std::to_string(currentSession_.mouseA.pollingHz).c_str() : "unknown", currentSession_.mouseB.pollingHz ? std::to_string(currentSession_.mouseB.pollingHz).c_str() : "unknown");
-        ImGui::TextDisabled("These labels belong to this recording, not to the currently connected mice.");
+        ImGui::TextWrapped("These labels apply only to this recording.");
         ImGui::BeginDisabled(!latencyFit_.valid && !dataAgeFit_.valid);
-        if (ImGui::Button("Save result to rankings")) SaveComparison();
-        ImGui::EndDisabled(); ImGui::EndDisabled();
-        ImGui::TextWrapped("%s",comparisonMessage_.c_str());
+        if (Ui::Action("Save result to rankings")) SaveComparison();
+        ImGui::EndDisabled();
+        ImGui::EndDisabled();
+        if (!comparisonMessage_.empty()) ImGui::TextWrapped("%s",comparisonMessage_.c_str());
     }
-    ImGui::EndDisabled();
-    ImGui::SeparatorText("Relative latency ranking");
-    ImGui::SetNextItemWidth(220.0f * UiScale());
+    reviewResult_ = false;
+    ImGui::Spacing();
+    ImGui::SetNextItemWidth((std::min)(Ui::Em(14), ImGui::GetContentRegionAvail().x * 0.77f));
     if (ImGui::Combo("Result",&rankingView_,"Data age (arrival time)\0Pipeline (time-weighted)\0")) rankingDirty_=true;
     if (ImGui::IsItemHovered()) ImGui::SetTooltip("Data age: when the movement reaches the PC, including the sampling delay of the polling interval.\nPipeline: the same without the sampling delay, about half an interval per mouse (1 ms at 500 Hz).");
-    ImGui::SameLine();
+    Ui::NextCheckbox("Correct for mouse placement");
     if (ImGui::Checkbox("Correct for mouse placement",&placementCorrection_)) rankingDirty_=true;
-    if (ImGui::IsItemHovered()) ImGui::SetTooltip("For a mouse pair with runs in both placements (opposite mouse angles), Typical uses the mean of the two placement medians.\nThis cancels the shift from how the mice sit in the hand. Other pairs use the median of all runs.\nSee Mouse placement below. Fastest and Latest always show single runs.");
-    RenderLibraryFilterBar(mouseLibrary_);
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("RLA estimates the placement shift from both angle signs for the same two setups.\nBest pairs opposite placements first. Single runs use half the measured shift.\nFastest and Latest show the original individual results.");
+    ImGui::AlignTextToFramePadding();
+    ImGui::TextUnformatted("Runs per setup");
+    auto runMode = [&](const char* label, RankingFilter::Mode mode, const char* help) {
+        Ui::NextCheckbox(label);
+        if (ImGui::RadioButton(label, rankingFilter_.mode == mode)) {
+            rankingFilter_.mode = mode;
+            rankingDirty_ = true;
+        }
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", help);
+    };
+    runMode("All", RankingFilter::All, "Use all enabled runs.");
+    runMode("Latest", RankingFilter::Latest, "Use the most recently saved results for each setup.");
+    runMode("Best", RankingFilter::Best, placementCorrection_
+        ? "Match the fastest runs from opposite placements against the same setup.\nBest 4 takes two from each side when possible. Extra slots use corrected latency."
+        : "Use the lowest latencies for each setup. Ties favor newer results.");
+    const bool limited = rankingFilter_.mode != RankingFilter::All;
+    if (limited) {
+        Ui::ContinueRow(Ui::Em(8));
+        ImGui::SetNextItemWidth(Ui::Em(8));
+        if (ImGui::InputInt("##Run count", &rankingFilter_.count)) {
+            rankingFilter_.count = (std::max)(1, rankingFilter_.count);
+            rankingDirty_ = true;
+        }
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Maximum number of enabled runs per setup, across all comparison mice.");
+    }
+    RenderLibraryFilterBar(mouseLibrary_, true);
     const bool dataAgeView=rankingView_==0;
     const int rankingMethod=dataAgeView ? LatencyMethod::DataAge : LatencyMethod::PipelineRanking;
     if (rankingDirty_) {
-        try { ranking_=mouseLibrary_.Ranking(rankingMethod,placementCorrection_); }
+        try { ranking_=mouseLibrary_.Ranking(rankingMethod,placementCorrection_,rankingFilter_); }
         catch (const std::exception& e) { ranking_.clear(); libraryMessage_=e.what(); }
+        const auto& comparisons = mouseLibrary_.Comparisons();
+        countedFor_.assign(comparisons.size(), 0);
+        for (const auto& row : ranking_) for (size_t index : row.selectedIndices)
+            countedFor_[index] |= comparisons[index].setupA == row.setupId ? 1 : 2;
+        savedRuns_ = mouseLibrary_.ResultRows(dataAgeView);
+        std::map<std::pair<std::string,std::string>,size_t> bestRuns;
+        for (size_t i=0;i<savedRuns_.size();++i) {
+            const auto& run=savedRuns_[i].run;
+            if (!run.enabled) continue;
+            const auto [entry,inserted]=bestRuns.emplace(std::make_pair(run.setupA,run.setupB),i);
+            const auto& previous=savedRuns_[entry->second].run;
+            if (!inserted && (run.spreadMs<previous.spreadMs || (run.spreadMs==previous.spreadMs && run.cycles>previous.cycles))) entry->second=i;
+        }
+        mostStable_.assign(savedRuns_.size(), false);
+        for (const auto& entry : bestRuns) mostStable_[entry.second] = true;
         rankingDirty_=false;
     }
-    ImGui::TextWrapped("Typical combines enabled runs. Fastest and Latest show single runs against the reference. Negative = faster; positive = slower. Order is based on Typical.");
-    ImGui::TextDisabled("Hover a mouse setup: all setups of the same mouse (other settings) are highlighted. Click a setup name to pin the highlight.");
+    ImGui::TextWrapped("Sorted by Typical. Negative values are faster than the reference. Select a setup to highlight its mouse.");
     std::map<int,const MouseRank*> references;
-    for (const auto& row : ranking_) if (row.group) {
-        auto& reference=references[row.group];
-        if (!reference || row.recordings>reference->recordings) reference=&row;
-    }
+    for (const auto& row : ranking_) if (row.reference) references[row.group] = &row;
     if (references.size()>1) ImGui::TextWrapped("These tables have no shared comparison. Their places cannot be compared with each other.");
-    if (references.empty()) ImGui::TextDisabled("No enabled comparisons yet.");
-    else if (placementCorrection_) {
+    if (references.empty()) ImGui::TextWrapped("No enabled comparisons. Analyze a recording with both mice and save the result here.");
+    else if (limited && placementCorrection_) {
+        size_t setups=0, corrected=0;
+        for (const auto& row : ranking_) if (row.recordings) {
+            ++setups;
+            if (row.correctedPairs==row.pairs) ++corrected;
+        }
+        ImGui::TextWrapped("%s    %zu / %zu setups corrected.%s",
+            rankingFilter_.mode==RankingFilter::Best ? "Best pairs opposite placements first." : "Latest keeps the original time order.",
+            corrected, setups, corrected<setups ? "    * Includes uncorrected runs." : "");
+    } else if (placementCorrection_) {
         size_t pairs=0,corrected=0;
         for (const auto& row : ranking_) { pairs+=row.pairs; corrected+=row.correctedPairs; }
-        ImGui::TextDisabled("Placement correction: %zu of %zu mouse pairs have runs in both placements.",corrected/2,pairs/2);
+        ImGui::TextDisabled("Pairs with both placements    %zu / %zu",corrected/2,pairs/2);
     }
     std::string openRankingKey;
     for (const auto& [group,reference] : references) {
         ImGui::PushID(group);
         ImGui::SeparatorText(("Difference from "+mouseLibrary_.Label(reference->setupId)).c_str());
-        if (ImGui::BeginTable("Mouse ranking",6,ImGuiTableFlags_RowBg|ImGuiTableFlags_BordersInnerV|ImGuiTableFlags_BordersOuterH)) {
+        const bool narrow = ImGui::GetContentRegionAvail().x < Ui::Em(43);
+        float tableHeight = 0;
+        if (narrow) {
+            const auto groupSize = std::count_if(ranking_.begin(), ranking_.end(), [group](const auto& row) { return row.group == group; });
+            tableHeight = (std::min)(10.0f, groupSize + 1.0f) * (ImGui::GetTextLineHeight() + 2 * ImGui::GetStyle().CellPadding.y) +
+                ImGui::GetStyle().ScrollbarSize + 2;
+        }
+        const auto flags = ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerV | ImGuiTableFlags_BordersOuterH;
+        if (ImGui::BeginTable("Mouse ranking", 6, flags | (narrow ? ImGuiTableFlags_ScrollX : 0),
+                ImVec2(0, tableHeight), narrow ? Ui::Em(43) : 0)) {
             ImGui::TableSetupColumn("Place",ImGuiTableColumnFlags_WidthFixed,ColumnWidth("Place",45.0f));
             ImGui::TableSetupColumn("Mouse setup",ImGuiTableColumnFlags_WidthStretch);
             for (const char* title : {"Typical ms","Fastest run ms","Latest run ms"})
                 ImGui::TableSetupColumn(title,ImGuiTableColumnFlags_WidthFixed,ColumnWidth(title,105.0f,"Reference"));
             ImGui::TableSetupColumn("Runs",ImGuiTableColumnFlags_WidthFixed,ColumnWidth("Runs",55.0f));
+            if (narrow) ImGui::TableSetupScrollFreeze(0, 1);
             ImGui::TableHeadersRow();
             size_t matchedRows=0;
             for (const auto& row : ranking_) {
                 if (row.group!=group) continue;
                 const bool matches=!FilterActive() || SetupMatches(mouseLibrary_,row.setupId);
-                // The reference stays visible, so a filtered table keeps its meaning.
-                if (FilterActive() && row.setupId!=reference->setupId && !matches) continue;
+                if (!matches && !(row.reference && libraryView.keepReference)) continue;
                 if (matches) ++matchedRows;
                 ImGui::PushID(row.setupId.c_str());
                 ImGui::TableNextRow(); PaintRow(mouseLibrary_,row.setupId);
@@ -662,7 +769,7 @@ void App::RenderMouseLibrary() {
                     }
                     if (tip.empty()) tip="Only setup of this mouse in this table.\n";
                     if (!mouse.empty()) tip+=libraryView.pinnedMouse==mouse ? "\nClick to unpin this mouse." : "\nClick to pin the highlight for this mouse.";
-                    ImGui::SetTooltip("%s",tip.c_str());
+                    ImGui::SetTooltip("%s\n%s",mouseLibrary_.Label(row.setupId).c_str(),tip.c_str());
                 }
                 ImGui::TableNextColumn();
                 const double typical=row.relativeMs-reference->relativeMs;
@@ -671,14 +778,14 @@ void App::RenderMouseLibrary() {
                 else ImGui::Text("%+.3f",typical);
                 WatchHover(mouseLibrary_,row.setupId);
                 const bool isReference=row.setupId==reference->setupId;
-                const auto direct=mouseLibrary_.DirectRuns(row.setupId,reference->setupId,rankingMethod);
+                const auto& direct = row.direct;
                 auto resultCell=[&](const char* id,double value,const std::string& key) {
                     ImGui::TableNextColumn();
                     if (isReference) { ImGui::TextDisabled("Reference"); WatchHover(mouseLibrary_,row.setupId); return; }
                     if (!direct.recordings) {
                         ImGui::TextDisabled("--");
                         WatchHover(mouseLibrary_,row.setupId);
-                        if (ImGui::IsItemHovered()) ImGui::SetTooltip("No direct run against this reference. Typical uses linked comparisons.");
+                        if (ImGui::IsItemHovered()) ImGui::SetTooltip("No selected run against this reference. Typical uses linked comparisons.");
                         return;
                     }
                     ImGui::PushID(id); ImGui::BeginDisabled(state_==AppState::Recording);
@@ -689,39 +796,48 @@ void App::RenderMouseLibrary() {
                 };
                 resultCell("fastest",direct.fastestMs,direct.fastestKey);
                 resultCell("latest",direct.latestMs,direct.latestKey);
-                ImGui::TableNextColumn(); ImGui::Text("%zu",row.recordings);
+                ImGui::TableNextColumn();
+                if (limited && isReference) ImGui::TextDisabled("--");
+                else if (limited && placementCorrection_ && row.correctedPairs<row.pairs)
+                    ImGui::TextColored(Ui::MouseB,"%zu *",row.recordings);
+                else ImGui::Text("%zu",row.recordings);
                 WatchHover(mouseLibrary_,row.setupId);
-                if (ImGui::IsItemHovered()) ImGui::SetTooltip("Enabled runs with any reference: %zu. Direct runs against this table's reference: %zu.\nMouse pairs: %zu, placement-corrected: %zu.",
-                    row.recordings,direct.recordings,row.pairs,placementCorrection_ ? row.correctedPairs : size_t{0});
+                if (ImGui::IsItemHovered()) {
+                    if (limited && isReference) ImGui::SetTooltip("The reference defines zero. Each other setup has its own run limit.");
+                    else ImGui::SetTooltip("Selected runs: %zu. Direct runs against this table's reference: %zu.\nMouse pairs: %zu, placement-corrected: %zu.%s",
+                        row.recordings,direct.recordings,row.pairs,row.correctedPairs,
+                        limited && placementCorrection_ && row.correctedPairs<row.pairs
+                            ? "\nCheck Mouse placement. Record the same pair with the mice on opposite sides." : "");
+                }
                 ImGui::PopID();
             }
             ImGui::EndTable();
-            if (FilterActive() && matchedRows==0) ImGui::TextDisabled("No setups match the filter in this table (reference stays visible).");
+            if (FilterActive() && matchedRows==0) ImGui::TextDisabled("No setups match the filter in this table.");
         }
         ImGui::PopID();
     }
     if (!openRankingKey.empty()) OpenRankedRun(openRankingKey);
     if (ImGui::TreeNode("How rankings work")) {
+        if (limited) ImGui::TextWrapped("The reference stays fixed. For indirect runs, RLA uses the other setup's Typical from All runs.");
+        if (limited && placementCorrection_) ImGui::TextWrapped("For each pair, RLA uses all enabled runs to estimate the difference between placements. It shifts each side halfway toward the other. Best uses only correctable runs when available. It takes opposite placements in pairs, then fills remaining slots by corrected latency. Latest selects by time.");
         ImGui::TextWrapped("Typical uses the median for each mouse pair and combines linked comparisons. A single fast run can differ from Typical. Fastest means the lowest measured difference, not the most repeatable result. Separate tables are needed only when no comparison connects their mice. Data age and Pipeline are ranked separately; select one under Result. Recordings saved before Data age existed use a calculated Data age: Pipeline + (T_B - T_A)/2.");
         ImGui::TreePop();
     }
     RenderPlacement(dataAgeView);
-    if (ImGui::CollapsingHeader("Saved runs",ImGuiTreeNodeFlags_DefaultOpen)) {
+    if (!savedRuns_.empty() && ImGui::CollapsingHeader("Saved runs",ImGuiTreeNodeFlags_DefaultOpen)) {
         ImGui::TextWrapped("%s",dataAgeView ?
             "All accepted runs are retained. Showing Data age results; calc. means calculated from the Pipeline result. Most stable marks the smallest spread against the same reference; ties favor more cycles." :
             "All accepted runs are retained. Showing Pipeline results. Most stable marks the smallest spread against the same reference; ties favor more cycles. A recording counts once in rankings, with the All result preferred.");
-        const auto rows=mouseLibrary_.ResultRows(dataAgeView);
-        std::map<std::pair<std::string,std::string>,size_t> bestRuns;
-        for (size_t i=0;i<rows.size();++i) {
-            const auto& run=rows[i].run;
-            if (!run.enabled) continue;
-            const auto [entry,inserted]=bestRuns.emplace(std::make_pair(run.setupA,run.setupB),i);
-            const auto& previous=rows[entry->second].run;
-            if (!inserted && (run.spreadMs<previous.spreadMs || (run.spreadMs==previous.spreadMs && run.cycles>previous.cycles))) entry->second=i;
-        }
+        const auto& rows = savedRuns_;
         std::string openKey;
-        if (ImGui::BeginTable("Comparison history",10,ImGuiTableFlags_RowBg|ImGuiTableFlags_ScrollY|ImGuiTableFlags_BordersInnerV|ImGuiTableFlags_BordersOuterH,ImVec2(0,ImGui::GetTextLineHeightWithSpacing()*14.0f))) {
+        const auto flags = ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY | ImGuiTableFlags_ScrollX |
+            ImGuiTableFlags_BordersInnerV | ImGuiTableFlags_BordersOuterH;
+        const float height = ImGui::GetFrameHeightWithSpacing() * (std::min)(13.0f, 2.0f + rows.size());
+        if (limited) ImGui::TextWrapped("Counts for shows which setup uses the run in this ranking. The Use box enables a run for selection.");
+        if (ImGui::BeginTable(limited ? "Limited comparison history" : "Comparison history", limited ? 11 : 10, flags, ImVec2(0, height),
+                (std::max)(Ui::Em(limited ? 78 : 72), ImGui::GetContentRegionAvail().x))) {
             ImGui::TableSetupColumn("Use",ImGuiTableColumnFlags_WidthFixed,ColumnWidth("Use",35.0f));
+            if (limited) ImGui::TableSetupColumn("Counts for",ImGuiTableColumnFlags_WidthFixed,ColumnWidth("Counts for",75.0f));
             ImGui::TableSetupColumn("Reference A",ImGuiTableColumnFlags_WidthStretch);
             ImGui::TableSetupColumn("Test B",ImGuiTableColumnFlags_WidthStretch);
             ImGui::TableSetupColumn("Method",ImGuiTableColumnFlags_WidthFixed,ColumnWidth("Method",85.0f,"Data age calc."));
@@ -737,13 +853,17 @@ void App::RenderMouseLibrary() {
                 const auto& [run,index,calculated]=rows[i];
                 if (FilterActive() && !SetupMatches(mouseLibrary_,run.setupA) && !SetupMatches(mouseLibrary_,run.setupB)) continue;
                 ++shownRuns;
-                const auto bestEntry=bestRuns.find({run.setupA,run.setupB});
-                const bool best=bestEntry!=bestRuns.end() && bestEntry->second==i;
+                const bool best = mostStable_[i];
                 ImGui::PushID(static_cast<int>(i)); ImGui::TableNextRow(); PaintRow(mouseLibrary_,run.setupA,run.setupB); ImGui::TableNextColumn();
                 bool enabled=run.enabled; ImGui::BeginDisabled(libraryReadOnly_);
                 if (ImGui::Checkbox("##Use run",&enabled)) { mouseLibrary_.SetEnabled(index,enabled); LibraryChanged(); }
                 if (calculated && ImGui::IsItemHovered()) ImGui::SetTooltip("Uses the Pipeline result of this recording, so this also changes the Pipeline ranking.");
                 ImGui::EndDisabled();
+                if (limited) {
+                    ImGui::TableNextColumn();
+                    constexpr const char* labels[] = {"--", "A", "B", "A + B"};
+                    ImGui::TextUnformatted(labels[countedFor_[index]]);
+                }
                 auto setupCell=[&](const std::string& setupId,const char* idSuffix) {
                     ImGui::TableNextColumn();
                     const auto mouse=MouseOf(mouseLibrary_,setupId);
@@ -752,7 +872,7 @@ void App::RenderMouseLibrary() {
                     if (ImGui::Selectable(std::format("{}{}",mouseLibrary_.Label(setupId),idSuffix).c_str(),false)) TogglePin(mouseLibrary_,setupId);
                     if (lit) ImGui::PopStyleColor();
                     WatchHover(mouseLibrary_,setupId);
-                    if (ImGui::IsItemHovered() && !mouse.empty()) ImGui::SetTooltip("All setups of this mouse are highlighted.\n%s",
+                    if (ImGui::IsItemHovered() && !mouse.empty()) ImGui::SetTooltip("%s\nAll setups of this mouse are highlighted.\n%s",mouseLibrary_.Label(setupId).c_str(),
                         libraryView.pinnedMouse==mouse ? "Click to unpin this mouse." : "Click to pin the highlight for this mouse.");
                 };
                 setupCell(run.setupA,"##A");
@@ -786,6 +906,5 @@ void App::RenderMouseLibrary() {
         }
         if (!openKey.empty()) OpenRankedRun(openKey);
     }
-    FinishLibraryView(mouseLibrary_);
 }
 }

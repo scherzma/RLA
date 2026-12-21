@@ -1,6 +1,6 @@
 # Independent Raw Input probe
 
-Build: `./tools/RawInputProbe/build.ps1`. Output: `x64/RawInputProbe/RawInputProbe.exe`.
+Run `./tools/RawInputProbe/build.ps1` with the [RLA build tools](../../docs/BUILD.md). It builds only the probe, runs both self-tests, and copies the executable to `x64/RawInputProbe/RawInputProbe.exe`.
 
 1. Close RLA and other mouse recorders.
 2. Open the probe. Click **Assign A**, wait half a second, then move only A. Repeat for B.

@@ -44,8 +44,8 @@ public:
     const MouseDevice* GetMouseBDevice() const;
 
     // Check if event belongs to Mouse A or B
-    bool IsMouseA(HANDLE handle) const { return handle == mouseA_; }
-    bool IsMouseB(HANDLE handle) const { return handle == mouseB_; }
+    bool IsMouseA(HANDLE handle) const { return handle && handle == mouseA_; }
+    bool IsMouseB(HANDLE handle) const { return handle && handle == mouseB_; }
 
     // Reset assignments
     void ResetAssignments();
@@ -55,8 +55,7 @@ public:
     int32_t GetAssignmentThreshold() const { return assignmentThreshold_; }
 
 private:
-    std::wstring GetDeviceName(HANDLE hDevice);
-    std::wstring GetDevicePath(HANDLE hDevice);
+    static std::wstring GetDevicePath(HANDLE hDevice);
 
     std::vector<MouseDevice> devices_;
     std::unordered_map<HANDLE, int64_t> movementAccumulator_; // Track movement per device

@@ -70,7 +70,7 @@ private:
     void UnregisterRawInput();
 
     // Hidden window for raw input (owned by input thread)
-    HWND inputHwnd_ = nullptr;
+    std::atomic<HWND> inputHwnd_{nullptr};
     std::atomic<HWND> foregroundHwnd_{nullptr};
     std::atomic<bool> foregroundTestActive_{false};
     std::atomic<int64_t> foregroundTestStart_{0};

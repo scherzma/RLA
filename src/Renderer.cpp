@@ -1,4 +1,5 @@
 #include "Renderer.h"
+#include "Ui.h"
 
 #include <imgui.h>
 #include <imgui_impl_win32.h>
@@ -13,7 +14,7 @@
 
 namespace RLA {
 namespace {
-constexpr float kBaseUiFontSize = 16.0f;
+constexpr float kBaseUiFontSize = 17.0f;
 constexpr ImWchar kGlyphRanges[] = {
     0x0020, 0x00FF, // Basic Latin + Latin-1 Supplement (includes ±, °, µ, ×, accents)
     0x2010, 0x2026, // Hyphens, dashes, quotes, ellipsis
@@ -56,10 +57,10 @@ void SetupBaseStyle(float scale) {
     ImGuiStyle& style = ImGui::GetStyle();
     style = ImGuiStyle();
     ImGui::StyleColorsDark(&style);
-    style.WindowPadding = ImVec2(10.0f, 8.0f);
-    style.FramePadding = ImVec2(7.0f, 3.5f);
-    style.CellPadding = ImVec2(8.0f, 3.0f);
-    style.ItemSpacing = ImVec2(8.0f, 5.0f);
+    style.WindowPadding = ImVec2(16.0f, 12.0f);
+    style.FramePadding = ImVec2(11.0f, 6.0f);
+    style.CellPadding = ImVec2(8.0f, 5.0f);
+    style.ItemSpacing = ImVec2(8.0f, 7.0f);
     style.ItemInnerSpacing = ImVec2(6.0f, 4.0f);
     style.IndentSpacing = 18.0f;
     style.ScrollbarSize = 14.0f;
@@ -69,8 +70,8 @@ void SetupBaseStyle(float scale) {
     style.PopupBorderSize = 1.0f;
     style.FrameBorderSize = 0.0f;
     style.WindowRounding = 0.0f;
-    style.ChildRounding = 4.0f;
-    style.FrameRounding = 4.0f;
+    style.ChildRounding = 7.0f;
+    style.FrameRounding = 5.0f;
     style.PopupRounding = 4.0f;
     style.ScrollbarRounding = 6.0f;
     style.GrabRounding = 4.0f;
@@ -78,9 +79,9 @@ void SetupBaseStyle(float scale) {
 
     ImVec4* c = style.Colors;
     c[ImGuiCol_Text] = ImVec4(0.92f, 0.94f, 0.96f, 1.00f);
-    c[ImGuiCol_TextDisabled] = ImVec4(0.56f, 0.60f, 0.67f, 1.00f);
-    c[ImGuiCol_WindowBg] = ImVec4(0.085f, 0.092f, 0.108f, 1.00f);
-    c[ImGuiCol_ChildBg] = ImVec4(0.085f, 0.092f, 0.108f, 1.00f);
+    c[ImGuiCol_TextDisabled] = ImVec4(0.63f, 0.70f, 0.78f, 1);
+    c[ImGuiCol_WindowBg] = ImVec4(0.052f, 0.072f, 0.10f, 1);
+    c[ImGuiCol_ChildBg] = ImVec4(0.090f, 0.122f, 0.165f, 1);
     c[ImGuiCol_PopupBg] = ImVec4(0.115f, 0.125f, 0.148f, 0.98f);
     c[ImGuiCol_Border] = ImVec4(0.24f, 0.27f, 0.34f, 0.55f);
     c[ImGuiCol_FrameBg] = ImVec4(0.145f, 0.165f, 0.205f, 1.00f);
@@ -88,22 +89,22 @@ void SetupBaseStyle(float scale) {
     c[ImGuiCol_FrameBgActive] = ImVec4(0.24f, 0.30f, 0.40f, 1.00f);
     c[ImGuiCol_TitleBg] = ImVec4(0.09f, 0.10f, 0.12f, 1.00f);
     c[ImGuiCol_TitleBgActive] = ImVec4(0.12f, 0.14f, 0.18f, 1.00f);
-    c[ImGuiCol_MenuBarBg] = ImVec4(0.108f, 0.118f, 0.140f, 1.00f);
+    c[ImGuiCol_MenuBarBg] = ImVec4(0.080f, 0.107f, 0.145f, 1);
     c[ImGuiCol_ScrollbarBg] = ImVec4(0.07f, 0.075f, 0.09f, 0.60f);
     c[ImGuiCol_ScrollbarGrab] = ImVec4(0.28f, 0.31f, 0.38f, 0.85f);
     c[ImGuiCol_ScrollbarGrabHovered] = ImVec4(0.36f, 0.41f, 0.50f, 0.95f);
     c[ImGuiCol_ScrollbarGrabActive] = ImVec4(0.42f, 0.49f, 0.60f, 1.00f);
-    c[ImGuiCol_CheckMark] = ImVec4(0.42f, 0.72f, 1.00f, 1.00f);
+    c[ImGuiCol_CheckMark] = Ui::Accent;
     c[ImGuiCol_SliderGrab] = ImVec4(0.32f, 0.58f, 0.88f, 1.00f);
     c[ImGuiCol_SliderGrabActive] = ImVec4(0.42f, 0.68f, 0.96f, 1.00f);
-    c[ImGuiCol_Button] = ImVec4(0.19f, 0.32f, 0.49f, 1.00f);
-    c[ImGuiCol_ButtonHovered] = ImVec4(0.25f, 0.42f, 0.64f, 1.00f);
-    c[ImGuiCol_ButtonActive] = ImVec4(0.17f, 0.35f, 0.56f, 1.00f);
-    c[ImGuiCol_Header] = ImVec4(0.17f, 0.26f, 0.39f, 0.85f);
-    c[ImGuiCol_HeaderHovered] = ImVec4(0.23f, 0.36f, 0.54f, 0.92f);
-    c[ImGuiCol_HeaderActive] = ImVec4(0.20f, 0.33f, 0.51f, 1.00f);
+    c[ImGuiCol_Button] = ImVec4(0.15f, 0.205f, 0.27f, 1);
+    c[ImGuiCol_ButtonHovered] = ImVec4(0.20f, 0.30f, 0.40f, 1);
+    c[ImGuiCol_ButtonActive] = ImVec4(0.17f, 0.27f, 0.34f, 1);
+    c[ImGuiCol_Header] = ImVec4(0.11f, 0.165f, 0.22f, 1);
+    c[ImGuiCol_HeaderHovered] = ImVec4(0.17f, 0.26f, 0.34f, 1);
+    c[ImGuiCol_HeaderActive] = ImVec4(0.18f, 0.30f, 0.36f, 1);
     c[ImGuiCol_Separator] = ImVec4(0.24f, 0.27f, 0.34f, 0.70f);
-    c[ImGuiCol_TableHeaderBg] = ImVec4(0.135f, 0.155f, 0.195f, 1.00f);
+    c[ImGuiCol_TableHeaderBg] = ImVec4(0.105f, 0.15f, 0.205f, 1);
     c[ImGuiCol_TableBorderStrong] = ImVec4(0.25f, 0.28f, 0.35f, 0.80f);
     c[ImGuiCol_TableBorderLight] = ImVec4(0.20f, 0.23f, 0.29f, 0.45f);
     c[ImGuiCol_TableRowBg] = ImVec4(0.0f, 0.0f, 0.0f, 0.0f);
@@ -113,8 +114,8 @@ void SetupBaseStyle(float scale) {
     ImPlotStyle& plot = ImPlot::GetStyle();
     plot = ImPlotStyle();
     ImPlot::StyleColorsDark(&plot);
-    plot.Colors[ImPlotCol_FrameBg] = ImVec4(0.095f, 0.105f, 0.125f, 1.00f);
-    plot.Colors[ImPlotCol_PlotBg] = ImVec4(0.068f, 0.074f, 0.088f, 1.00f);
+    plot.Colors[ImPlotCol_FrameBg] = ImVec4(0.090f, 0.122f, 0.165f, 1.00f);
+    plot.Colors[ImPlotCol_PlotBg] = ImVec4(0.055f, 0.078f, 0.11f, 1.00f);
     plot.Colors[ImPlotCol_PlotBorder] = ImVec4(0.24f, 0.27f, 0.34f, 0.65f);
     plot.Colors[ImPlotCol_LegendBg] = ImVec4(0.10f, 0.11f, 0.135f, 0.92f);
     plot.Colors[ImPlotCol_LegendBorder] = ImVec4(0.25f, 0.28f, 0.35f, 0.70f);
@@ -140,15 +141,8 @@ bool Renderer::Initialize(HWND hwnd, int width, int height) {
     width_ = width;
     height_ = height;
 
-    if (!CreateDeviceAndSwapChain(hwnd, width, height)) {
-        return false;
-    }
-
-    if (!CreateRenderTarget()) {
-        return false;
-    }
-
-    if (!InitializeImGui(hwnd)) {
+    if (!CreateDeviceAndSwapChain(hwnd, width, height) || !CreateRenderTarget() || !InitializeImGui(hwnd)) {
+        Shutdown();
         return false;
     }
 
@@ -264,6 +258,7 @@ void Renderer::ApplyStyleAndFont(float dpiScale, float fontScale, bool rebuildBa
         for (const wchar_t* filename : {L"segoeui.ttf", L"arial.ttf", L"tahoma.ttf"}) {
             if (LoadFontFile(*io.Fonts, fontsDir / filename, pixelSize, config, kGlyphRanges)) {
                 hasCustomFont_ = true;
+                LoadFontFile(*io.Fonts, fontsDir / L"seguisb.ttf", std::round(25.0f * effectiveScale), config, kGlyphRanges);
                 break;
             }
         }
@@ -294,24 +289,24 @@ bool Renderer::InitializeImGui(HWND hwnd) {
     ApplyStyleAndFont(initialDpi > 0.0f ? initialDpi : 1.0f, fontScale_, false);
 
     // Setup Platform/Renderer backends
-    if (!ImGui_ImplWin32_Init(hwnd)) {
-        return false;
+    if (ImGui_ImplWin32_Init(hwnd)) {
+        if (ImGui_ImplDX11_Init(device_, deviceContext_)) return true;
+        ImGui_ImplWin32_Shutdown();
     }
-
-    if (!ImGui_ImplDX11_Init(device_, deviceContext_)) {
-        return false;
-    }
-
-    return true;
+    ImPlot::DestroyContext();
+    ImGui::DestroyContext();
+    return false;
 }
 
 void Renderer::Shutdown() {
-    if (!initialized_) return;
-
-    ImGui_ImplDX11_Shutdown();
-    ImGui_ImplWin32_Shutdown();
-    ImPlot::DestroyContext();
-    ImGui::DestroyContext();
+    if (initialized_) {
+        ImGui_ImplDX11_Shutdown();
+        ImGui_ImplWin32_Shutdown();
+        ImPlot::DestroyContext();
+        ImGui::DestroyContext();
+    }
+    pendingWidth_ = pendingHeight_ = 0;
+    pendingDpiScale_ = pendingFontScale_ = 0;
 
     CleanupRenderTarget();
 
@@ -374,7 +369,7 @@ void Renderer::EndFrame() {
 }
 
 void Renderer::OnResize(int width, int height) {
-    if (!initialized_ || width == 0 || height == 0) return;
+    if (!initialized_ || width <= 0 || height <= 0) return;
 
     pendingWidth_ = width;
     pendingHeight_ = height;

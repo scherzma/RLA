@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Types.h"
+#include "FileOutput.h"
 
 #include <string>
 #include <optional>
@@ -18,7 +19,8 @@ public:
                     const RecordingSession& session,
                     const AnalysisResult& result,
                     const std::wstring& mouseAName,
-                    const std::wstring& mouseBName);
+                    const std::wstring& mouseBName,
+                    SaveMode mode = SaveMode::Replace);
 
     // Load session from JSON file
     std::optional<RecordingSession> LoadFromJson(const std::filesystem::path& path);

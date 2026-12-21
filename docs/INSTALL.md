@@ -11,11 +11,13 @@ The release also provides **RLA.exe** directly. The ZIP includes the installatio
 
 ## First recording
 
-1. Click **Assign** beside A, then move only the reference mouse. Assign B the same way.
+1. Click **Assign A** and move only the reference mouse. When RLA asks for B, move only the test mouse.
 2. Use **Mouse settings** beside each mouse to select or create its name and connection. Link wired and wireless connections to the same name.
-3. Click **Start Recording**. Move both mice together through several smooth back-and-forth cycles. Start Recording opens the graph.
+3. Click **Start recording**. Move both mice together through several smooth back-and-forth cycles. The graph opens automatically.
 4. Click or press **Esc** to stop raw capture. RLA saves the completed recording automatically.
-5. Click **Analyze latency**, or let automatic analysis run for linked mice. The result names the faster mouse. **Recorded rate** shows the Hz stored for A and B.
+5. Click **Analyze latency**, or let automatic analysis run for linked mice. The result names the faster mouse. The toolbar shows the recorded rates for A and B in Hz.
+
+Select **Review / save result** to check the mouse labels in **Rankings**. Select **Recording** to return to the graph. Use **View > Text size** to adjust the text.
 
 Use one RLA instance at a time. Close input-sharing software when comparing mice. In local tests, active Synergy reduced the combined observed event rate; closing it restored the rate.
 

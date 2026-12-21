@@ -1,8 +1,26 @@
 #include "Autosave.h"
 #include <atomic>
 #include <format>
+#include <string_view>
 
 namespace RLA {
+namespace {
+// Match only the timestamp, process ID and sequence produced by SaveFile.
+bool IsAutosaveName(std::wstring_view name) {
+    constexpr std::wstring_view prefix = L"RLA-autosave-", suffix = L".json";
+    if (!name.starts_with(prefix) || !name.ends_with(suffix)) return false;
+    name.remove_prefix(prefix.size());
+    name.remove_suffix(suffix.size());
+    for (size_t width : {8, 6, 3, 0}) {
+        const auto dash = name.find(L'-');
+        if (dash == name.npos || dash == 0 || (width && dash != width) ||
+            name.substr(0, dash).find_first_not_of(L"0123456789") != name.npos) return false;
+        name.remove_prefix(dash + 1);
+    }
+    return !name.empty() && name.find_first_not_of(L"0123456789") == name.npos;
+}
+}
+
 Autosave::Autosave(std::filesystem::path directory) : directory_(std::move(directory)), worker_(&Autosave::Run, this) {}
 Autosave::~Autosave() {
     { std::lock_guard lock(mutex_); closing_ = true; }
@@ -42,17 +60,9 @@ std::filesystem::path Autosave::SaveFile(const Job& job) {
             now.wYear, now.wMonth, now.wDay, now.wHour, now.wMinute, now.wSecond, now.wMilliseconds,
             GetCurrentProcessId(), sequence++);
     } while (std::filesystem::exists(path));
-    auto temporary = path; temporary += L".part";
-    try {
-        DataStore store;
-        if (!store.SaveToJson(temporary, job.session, {}, job.nameA, job.nameB))
-            throw std::runtime_error(store.GetLastError());
-        // Publish only a complete JSON file. Windows rename will not replace an existing file.
-        std::filesystem::rename(temporary, path);
-    } catch (...) {
-        std::error_code ignored; std::filesystem::remove(temporary, ignored);
-        throw;
-    }
+    DataStore store;
+    if (!store.SaveToJson(path, job.session, {}, job.nameA, job.nameB, SaveMode::CreateNew))
+        throw std::runtime_error(store.GetLastError());
     return path;
 }
 size_t Autosave::ClearFiles() {
@@ -63,7 +73,7 @@ size_t Autosave::ClearFiles() {
         // No recursion, directory removal, or following links. Preserve manual saves.
         const DWORD attributes = GetFileAttributesW(entry.path().c_str());
         if (attributes == INVALID_FILE_ATTRIBUTES || (attributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT))) continue;
-        if (filename.starts_with(L"RLA-autosave-") && entry.path().extension() == L".json")
+        if (IsAutosaveName(filename))
             removed += std::filesystem::remove(entry.path());
     }
     return removed;

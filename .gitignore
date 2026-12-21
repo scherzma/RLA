@@ -3,6 +3,14 @@
 ##
 ## Get latest from https://github.com/github/gitignore/blob/master/VisualStudio.gitignore
 
+# RLA dependencies, local settings, and default exports
+/vcpkg_installed/
+/.claude/settings.local.json
+/imgui.ini
+/session.json
+/session.csv
+/nul
+
 # User-specific files
 *.rsuser
 *.suo

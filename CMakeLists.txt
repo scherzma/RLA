@@ -12,13 +12,24 @@ find_package(imgui CONFIG REQUIRED)
 find_package(implot CONFIG REQUIRED)
 find_package(nlohmann_json CONFIG REQUIRED)
 add_library(rla_core STATIC
-    src/App.cpp src/Analyzer.cpp src/Latency.cpp src/MouseLibrary.cpp
-    src/MouseLibraryUI.cpp src/Autosave.cpp src/DataStore.cpp src/DeviceManager.cpp
-    src/InputEngine.cpp src/Renderer.cpp)
+    src/Analyzer.cpp
+    src/App.cpp
+    src/Autosave.cpp
+    src/DataStore.cpp
+    src/DeviceManager.cpp
+    src/Environment.cpp
+    src/InputEngine.cpp
+    src/Latency.cpp
+    src/MouseLibrary.cpp
+    src/MouseLibraryUI.cpp
+    src/Plots.cpp
+    src/RecordingUI.cpp
+    src/Renderer.cpp
+)
 target_compile_definitions(rla_core PUBLIC UNICODE _UNICODE)
 target_include_directories(rla_core PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
 target_link_libraries(rla_core PUBLIC imgui::imgui implot::implot nlohmann_json::nlohmann_json
-    d3d11 dxgi d3dcompiler comdlg32 shell32 user32 gdi32 imm32 dwmapi bcrypt)
+    d3d11 dxgi d3dcompiler comdlg32 shell32 user32 gdi32 imm32 dwmapi bcrypt powrprof cfgmgr32)
 if(MSVC)
     target_compile_options(rla_core PUBLIC /utf-8 /EHsc)
 endif()
@@ -29,8 +40,20 @@ if(BUILD_TESTING)
     add_executable(RLARegression tests/Regression.cpp)
     target_link_libraries(RLARegression PRIVATE rla_core)
     add_test(NAME regression COMMAND RLARegression)
-    set_tests_properties(regression PROPERTIES TIMEOUT 180 WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
-    # README screenshots from the local library (read-only). Not part of the package.
+    set_tests_properties(regression PROPERTIES TIMEOUT 180)
+
+    # Keep the independent probe separate from RLA's capture and rendering code.
+    add_executable(RawInputProbe WIN32 tools/RawInputProbe/main.cpp)
+    target_compile_definitions(RawInputProbe PRIVATE UNICODE _UNICODE)
+    target_link_libraries(RawInputProbe PRIVATE nlohmann_json::nlohmann_json user32 gdi32 hid shell32)
+    if(MSVC)
+        target_compile_options(RawInputProbe PRIVATE /utf-8 /W4)
+    endif()
+    add_test(NAME probe-counters COMMAND RawInputProbe --self-test)
+    add_test(NAME probe-arguments COMMAND RawInputProbe --report-data --verify-report-data)
+    set_tests_properties(probe-counters probe-arguments PROPERTIES TIMEOUT 15)
+
+    # README screenshots from a fixture or the local library (read-only). Not part of the package.
     add_executable(RLAScreenshots tools/Screenshots/Screenshots.cpp)
     target_link_libraries(RLAScreenshots PRIVATE rla_core)
 endif()

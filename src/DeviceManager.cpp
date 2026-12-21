@@ -1,7 +1,8 @@
 #include "DeviceManager.h"
 
-#include <algorithm>
-#include <cmath>
+#include <climits>
+#include <cstdlib>
+#include <utility>
 
 namespace RLA {
 
@@ -9,54 +10,40 @@ DeviceManager::DeviceManager() {
     EnumerateDevices();
 }
 
-void DeviceManager::EnumerateDevices() {
-    devices_.clear();
-
-    UINT numDevices = 0;
-    GetRawInputDeviceList(nullptr, &numDevices, sizeof(RAWINPUTDEVICELIST));
-
-    if (numDevices == 0) return;
-
-    std::vector<RAWINPUTDEVICELIST> deviceList(numDevices);
-    if (GetRawInputDeviceList(deviceList.data(), &numDevices, sizeof(RAWINPUTDEVICELIST)) == static_cast<UINT>(-1)) {
-        return;
-    }
-
-    for (const auto& device : deviceList) {
-        if (device.dwType == RIM_TYPEMOUSE) {
-            MouseDevice md;
-            md.handle = device.hDevice;
-            md.name = GetDeviceName(device.hDevice);
-            md.path = GetDevicePath(device.hDevice);
-            md.assigned = (device.hDevice == mouseA_ || device.hDevice == mouseB_);
-            devices_.push_back(md);
-        }
-    }
+namespace {
+std::wstring DeviceName(const std::wstring& path) {
+    if (path.empty()) return L"Unknown Device";
+    const auto vid = path.find(L"VID_");
+    const auto pid = path.find(L"PID_");
+    if (vid == std::wstring::npos || pid == std::wstring::npos || vid + 8 > path.size() || pid + 8 > path.size())
+        return L"Mouse Device";
+    return L"Mouse [VID:" + path.substr(vid + 4, 4) + L" PID:" + path.substr(pid + 4, 4) + L"]";
 }
+} // namespace
 
-std::wstring DeviceManager::GetDeviceName(HANDLE hDevice) {
-    UINT size = 0;
-    GetRawInputDeviceInfoW(hDevice, RIDI_DEVICENAME, nullptr, &size);
+void DeviceManager::EnumerateDevices() {
+    UINT capacity = 0;
+    if (GetRawInputDeviceList(nullptr, &capacity, sizeof(RAWINPUTDEVICELIST)) == UINT_MAX) return;
 
-    if (size == 0) return L"Unknown Device";
-
-    std::wstring name(size, L'\0');
-    if (GetRawInputDeviceInfoW(hDevice, RIDI_DEVICENAME, name.data(), &size) == static_cast<UINT>(-1)) {
-        return L"Unknown Device";
+    // Hardware can change between the size query and the read. The return value
+    // is the actual count on success, and capacity is updated on buffer growth.
+    std::vector<RAWINPUTDEVICELIST> list;
+    for (int attempt = 0; capacity && attempt < 3; ++attempt) {
+        list.resize(capacity);
+        const UINT count = GetRawInputDeviceList(list.data(), &capacity, sizeof(RAWINPUTDEVICELIST));
+        if (count != UINT_MAX) {
+            list.resize(count);
+            break;
+        }
+        if (GetLastError() != ERROR_INSUFFICIENT_BUFFER || attempt == 2) return;
     }
-
-    // Extract a friendly name from the device path
-    // Typical format: \\?\HID#VID_046D&PID_C539...
-    auto vidPos = name.find(L"VID_");
-    auto pidPos = name.find(L"PID_");
-
-    if (vidPos != std::wstring::npos && pidPos != std::wstring::npos) {
-        std::wstring vid = name.substr(vidPos + 4, 4);
-        std::wstring pid = name.substr(pidPos + 4, 4);
-        return L"Mouse [VID:" + vid + L" PID:" + pid + L"]";
+    devices_.clear();
+    for (const auto& device : list) {
+        if (device.dwType != RIM_TYPEMOUSE || !device.hDevice) continue;
+        auto path = GetDevicePath(device.hDevice);
+        devices_.push_back({device.hDevice, DeviceName(path), std::move(path),
+                            device.hDevice == mouseA_ || device.hDevice == mouseB_});
     }
-
-    return L"Mouse Device";
 }
 
 std::wstring DeviceManager::GetDevicePath(HANDLE hDevice) {
@@ -70,7 +57,7 @@ std::wstring DeviceManager::GetDevicePath(HANDLE hDevice) {
         return L"";
     }
 
-    path.resize(path.find(L'\0') == std::wstring::npos ? path.size() : path.find(L'\0'));
+    if (const auto end = path.find(L'\0'); end != path.npos) path.resize(end);
     return path;
 }
 
@@ -93,7 +80,7 @@ void DeviceManager::CancelAssignment() {
 }
 
 bool DeviceManager::ProcessEvent(const MouseEvent& event) {
-    if (!assigningMouseA_ && !assigningMouseB_) {
+    if (!IsAssigning() || !event.deviceHandle) {
         return false;
     }
 
@@ -108,10 +95,9 @@ bool DeviceManager::ProcessEvent(const MouseEvent& event) {
     // Accumulate movement
     int64_t movement = std::abs(static_cast<int64_t>(event.deltaX)) +
                        std::abs(static_cast<int64_t>(event.deltaY));
-    movementAccumulator_[event.deviceHandle] += movement;
-
-    // Check if threshold reached
-    if (movementAccumulator_[event.deviceHandle] >= assignmentThreshold_) {
+    auto& accumulated = movementAccumulator_[event.deviceHandle];
+    accumulated += movement;
+    if (accumulated >= assignmentThreshold_) {
         if (assigningMouseA_) {
             mouseA_ = event.deviceHandle;
             assigningMouseA_ = false;

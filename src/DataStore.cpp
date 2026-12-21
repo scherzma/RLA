@@ -1,4 +1,5 @@
 #include "DataStore.h"
+#include "Text.h"
 
 #include <nlohmann/json.hpp>
 #include <fstream>
@@ -7,6 +8,7 @@
 #include <ctime>
 #include <cmath>
 #include <limits>
+#include <sstream>
 #include <stdexcept>
 #include <type_traits>
 
@@ -43,6 +45,27 @@ static void ValidateSession(const RecordingSession& session) {
     if (session.startTimestamp < 0 || session.endTimestamp < session.startTimestamp) {
         throw std::runtime_error("Invalid recording time range");
     }
+    for (const auto* profile : {&session.mouseA, &session.mouseB}) {
+        const auto& mouse = *profile;
+        if (mouse.pollingHz<0 || mouse.pollingHz>32000 || mouse.mouseId.size()>128 || mouse.setupId.size()>128 ||
+            mouse.name.size()>160 || mouse.label.size()>160 || mouse.devicePath.size()>32768 ||
+            (!mouse.setupId.empty() && (mouse.mouseId.empty() || mouse.name.empty() ||
+                (mouse.connection!="Wired" && mouse.connection!="Wireless" && mouse.connection!="Bluetooth" && mouse.connection!="Other"))))
+            throw std::runtime_error("Invalid saved mouse profile");
+    }
+    if (session.environment.available) {
+        const auto& e = session.environment;
+        if (!(e.cpuLoadPercent == -1 || (e.cpuLoadPercent >= 0 && e.cpuLoadPercent <= 100)) ||
+            !(e.timerResolutionMs == -1 || (e.timerResolutionMs > 0 && e.timerResolutionMs <= 1e6)) ||
+            e.usbHubsA < -1 || e.usbHubsA > 32 || e.usbHubsB < -1 || e.usbHubsB > 32 ||
+            e.knownPrograms.size() > 64)
+            throw std::runtime_error("Invalid environment metadata");
+        for (const auto* value : {&e.windowsVersion, &e.powerPlan, &e.usbControllerA, &e.usbControllerB,
+                                  &e.usbControllerIdA, &e.usbControllerIdB})
+            if (value->size() > 512) throw std::runtime_error("Invalid environment metadata");
+        for (const auto& name : e.knownPrograms)
+            if (name.size() > 512) throw std::runtime_error("Invalid environment metadata");
+    }
     for (const auto* events : { &session.eventsA, &session.eventsB }) {
         int64_t previous = session.startTimestamp;
         for (const auto& event : *events) {
@@ -52,30 +75,6 @@ static void ValidateSession(const RecordingSession& session) {
             previous = event.timestamp;
         }
     }
-}
-
-// Helper to convert wide string to UTF-8
-static std::string WideToUtf8(const std::wstring& wide) {
-    if (wide.empty()) return "";
-
-    int size = WideCharToMultiByte(CP_UTF8, 0, wide.c_str(), static_cast<int>(wide.size()),
-                                   nullptr, 0, nullptr, nullptr);
-    std::string result(size, '\0');
-    WideCharToMultiByte(CP_UTF8, 0, wide.c_str(), static_cast<int>(wide.size()),
-                        result.data(), size, nullptr, nullptr);
-    return result;
-}
-
-// Helper to convert UTF-8 to wide string
-static std::wstring Utf8ToWide(const std::string& utf8) {
-    if (utf8.empty()) return L"";
-
-    int size = MultiByteToWideChar(CP_UTF8, 0, utf8.c_str(), static_cast<int>(utf8.size()),
-                                   nullptr, 0);
-    std::wstring result(size, L'\0');
-    MultiByteToWideChar(CP_UTF8, 0, utf8.c_str(), static_cast<int>(utf8.size()),
-                        result.data(), size);
-    return result;
 }
 
 // Get current ISO 8601 timestamp
@@ -95,7 +94,8 @@ bool DataStore::SaveToJson(const std::filesystem::path& path,
                            const RecordingSession& session,
                            const AnalysisResult& result,
                            const std::wstring& mouseAName,
-                           const std::wstring& mouseBName) {
+                           const std::wstring& mouseBName,
+                           SaveMode mode) {
     lastError_.clear();
     try {
         ValidateSession(session);
@@ -143,42 +143,42 @@ bool DataStore::SaveToJson(const std::filesystem::path& path,
                 {"legacySuppressed", c.legacySuppressed}};
         }
 
+        if (session.environment.available) {
+            const auto& e = session.environment;
+            auto usb = [](const std::string& name, const std::string& id, int hubs) {
+                return json{{"controller", name}, {"controllerId", id}, {"hubs", hubs}};
+            };
+            j["environment"] = {{"version", 1}, {"windowsVersion", e.windowsVersion}, {"powerPlan", e.powerPlan},
+                {"cpuLoadPercent", e.cpuLoadPercent}, {"timerResolutionMs", e.timerResolutionMs},
+                {"knownPrograms", e.knownPrograms},
+                {"usbA", usb(e.usbControllerA, e.usbControllerIdA, e.usbHubsA)},
+                {"usbB", usb(e.usbControllerB, e.usbControllerIdB, e.usbHubsB)}};
+        }
         if (session.captureTestMode) {
             j["captureTest"] = {{"version",1},{"mode",session.captureTestMode},
                 {"cursorConfined",session.testCursorConfined},{"startDrops",session.testStartDrops},
                 {"startErrors",session.testStartErrors}};
         }
-        // Store events
-        json eventsA = json::array();
-        for (const auto& e : session.eventsA) {
-            eventsA.push_back({
-                {"t", e.timestamp},
-                {"dx", e.deltaX},
-                {"dy", e.deltaY}
-            });
-        }
-        j["eventsA"] = eventsA;
-
-        json eventsB = json::array();
-        for (const auto& e : session.eventsB) {
-            eventsB.push_back({
-                {"t", e.timestamp},
-                {"dx", e.deltaX},
-                {"dy", e.deltaY}
-            });
-        }
-        j["eventsB"] = eventsB;
-
-        // Write to file
-        std::ofstream file(path);
-        if (!file) {
-            lastError_ = "Failed to open file for writing: " + path.string();
-            return false;
-        }
-
-        file.exceptions(std::ios::failbit | std::ios::badbit);
-        file << std::setw(2) << j;
-        file.close();
+        // Serialize metadata with the JSON library. Stream the integer-only event
+        // arrays in bounded chunks instead of allocating a JSON object per report.
+        FileOutput file(path);
+        file.Print("{{\n");
+        for (const auto& [key, value] : j.items())
+            file.Print("  {}: {},\n", json(key).dump(), value.dump());
+        auto writeEvents = [&](const char* key, const std::vector<MouseEvent>& events) {
+            file.Print("  \"{}\": [", key);
+            bool first = true;
+            for (const auto& e : events) {
+                file.Print("{}\n    {{\"dx\":{},\"dy\":{},\"t\":{}}}", first ? "" : ",", e.deltaX, e.deltaY, e.timestamp);
+                first = false;
+            }
+            file.Print("\n  ]");
+        };
+        writeEvents("eventsA", session.eventsA);
+        file.Print(",\n");
+        writeEvents("eventsB", session.eventsB);
+        file.Print("\n}}\n");
+        file.Commit(mode);
         return true;
     }
     catch (const std::exception& e) {
@@ -192,7 +192,7 @@ std::optional<RecordingSession> DataStore::LoadFromJson(const std::filesystem::p
     try {
         std::ifstream file(path);
         if (!file) {
-            lastError_ = "Failed to open file for reading: " + path.string();
+            lastError_ = "Failed to open file for reading: " + WideToUtf8(path.native());
             return std::nullopt;
         }
 
@@ -211,11 +211,6 @@ std::optional<RecordingSession> DataStore::LoadFromJson(const std::filesystem::p
             if (!source.contains("profile")) return mouse;
             const auto& p=source.at("profile");
             mouse={p.at("mouseId"),p.at("setupId"),p.at("name"),p.at("connection"),p.at("label"),p.at("devicePath"),ReadInteger<int>(p.at("pollingHz"))};
-            if (mouse.pollingHz<0 || mouse.pollingHz>32000 || mouse.mouseId.size()>128 || mouse.setupId.size()>128 ||
-                mouse.name.size()>160 || mouse.label.size()>160 || mouse.devicePath.size()>32768 ||
-                (!mouse.setupId.empty() && (mouse.mouseId.empty() || mouse.name.empty() ||
-                    (mouse.connection!="Wired" && mouse.connection!="Wireless" && mouse.connection!="Bluetooth" && mouse.connection!="Other"))))
-                throw std::runtime_error("Invalid saved mouse profile");
             return mouse;
         };
         session.mouseA=readIdentity(j.at("mouseA")); session.mouseB=readIdentity(j.at("mouseB"));
@@ -228,6 +223,26 @@ std::optional<RecordingSession> DataStore::LoadFromJson(const std::filesystem::p
                 ReadInteger<uint64_t>(c.at("readErrors")), ReadInteger<uint64_t>(c.at("droppedEvents")),
                 ReadInteger<uint32_t>(c.at("lastError")), c.value("legacySuppressed", false)};
         }
+        if (j.contains("environment")) {
+            const auto& e = j.at("environment");
+            if (ReadInteger<int>(e.at("version")) != 1) throw std::runtime_error("Unsupported environment metadata");
+            auto& out = session.environment;
+            out.available = true;
+            e.at("windowsVersion").get_to(out.windowsVersion);
+            e.at("powerPlan").get_to(out.powerPlan);
+            e.at("cpuLoadPercent").get_to(out.cpuLoadPercent);
+            e.at("timerResolutionMs").get_to(out.timerResolutionMs);
+            const auto& programs = e.at("knownPrograms");
+            if (!programs.is_array() || programs.size() > 64) throw std::runtime_error("Invalid program list");
+            programs.get_to(out.knownPrograms);
+            auto usb = [](const json& value, std::string& name, std::string& id, int& hubs) {
+                value.at("controller").get_to(name);
+                value.at("controllerId").get_to(id);
+                hubs = ReadInteger<int>(value.at("hubs"));
+            };
+            usb(e.at("usbA"), out.usbControllerA, out.usbControllerIdA, out.usbHubsA);
+            usb(e.at("usbB"), out.usbControllerB, out.usbControllerIdB, out.usbHubsB);
+        }
         if (j.contains("captureTest")) {
             const auto& test=j.at("captureTest");
             session.captureTestMode=ReadInteger<int>(test.at("mode"));
@@ -237,16 +252,18 @@ std::optional<RecordingSession> DataStore::LoadFromJson(const std::filesystem::p
             session.testStartDrops=ReadInteger<uint64_t>(test.at("startDrops"));
             session.testStartErrors=ReadInteger<uint64_t>(test.at("startErrors"));
         }
-        auto readEvents = [](const json& source, std::vector<MouseEvent>& events) {
+        auto readEvents = [](const json& source, const json& mouse, std::vector<MouseEvent>& events) {
             if (!source.is_array()) throw std::runtime_error("Expected an event array");
+            if (mouse.contains("eventCount") && ReadInteger<size_t>(mouse.at("eventCount")) != source.size())
+                throw std::runtime_error("Event count does not match the saved reports");
             events.reserve(source.size());
             for (const auto& e : source) {
                 events.push_back({ nullptr, ReadInteger<int64_t>(e.at("t")),
                     ReadInteger<int32_t>(e.at("dx")), ReadInteger<int32_t>(e.at("dy")) });
             }
         };
-        readEvents(j.at("eventsA"), session.eventsA);
-        readEvents(j.at("eventsB"), session.eventsB);
+        readEvents(j.at("eventsA"), j.at("mouseA"), session.eventsA);
+        readEvents(j.at("eventsB"), j.at("mouseB"), session.eventsB);
         ValidateSession(session);
         return session;
     }
@@ -261,42 +278,19 @@ bool DataStore::ExportToCsv(const std::filesystem::path& path,
     lastError_.clear();
     try {
         ValidateSession(session);
-        std::ofstream file(path);
-        if (!file) {
-            lastError_ = "Failed to open file for writing: " + path.string();
-            return false;
-        }
-
-        file.exceptions(std::ios::failbit | std::ios::badbit);
-        // Write header
-        file << "timestamp_us,mouse,deltaX,deltaY,velocity\n";
-
-        // Calculate microseconds per tick
-        double usPerTick = 1000000.0 / session.qpcFrequency;
-
-        // Write Mouse A events
-        for (const auto& e : session.eventsA) {
-            double us = (e.timestamp - session.startTimestamp) * usPerTick;
-            double velocity = std::hypot(static_cast<double>(e.deltaX), static_cast<double>(e.deltaY));
-            file << std::fixed << std::setprecision(2)
-                 << us << ",A,"
-                 << e.deltaX << ","
-                 << e.deltaY << ","
-                 << velocity << "\n";
-        }
-
-        // Write Mouse B events
-        for (const auto& e : session.eventsB) {
-            double us = (e.timestamp - session.startTimestamp) * usPerTick;
-            double velocity = std::hypot(static_cast<double>(e.deltaX), static_cast<double>(e.deltaY));
-            file << std::fixed << std::setprecision(2)
-                 << us << ",B,"
-                 << e.deltaX << ","
-                 << e.deltaY << ","
-                 << velocity << "\n";
-        }
-
-        file.close();
+        FileOutput file(path);
+        file.Print("timestamp_us,mouse,deltaX,deltaY,velocity\r\n");
+        const double usPerTick = 1000000.0 / session.qpcFrequency;
+        auto writeEvents = [&](char mouse, const std::vector<MouseEvent>& events) {
+            for (const auto& e : events) {
+                const double us = (e.timestamp - session.startTimestamp) * usPerTick;
+                const double magnitude = std::hypot(static_cast<double>(e.deltaX), static_cast<double>(e.deltaY));
+                file.Print("{:.2f},{},{},{},{:.2f}\r\n", us, mouse, e.deltaX, e.deltaY, magnitude);
+            }
+        };
+        writeEvents('A', session.eventsA);
+        writeEvents('B', session.eventsB);
+        file.Commit();
         return true;
     }
     catch (const std::exception& e) {

@@ -1,4 +1,5 @@
 #include "Analyzer.h"
+#include "Statistics.h"
 #include <algorithm>
 #include <cmath>
 #include <numeric>
@@ -6,18 +7,13 @@
 
 namespace RLA {
 namespace {
-double Median(std::vector<double> values) {
-    if (values.empty()) return 0;
-    std::sort(values.begin(), values.end());
-    const size_t n = values.size();
-    return n % 2 ? values[n / 2] : (values[n / 2 - 1] + values[n / 2]) * 0.5;
-}
 double Interval(const std::vector<MouseEvent>& events, double frequency) {
     std::vector<double> values;
+    values.reserve(events.size());
     for (size_t i = 1; i < events.size(); ++i)
         if (events[i].timestamp > events[i - 1].timestamp)
             values.push_back((events[i].timestamp - events[i - 1].timestamp) * 1000.0 / frequency);
-    return Median(std::move(values));
+    return MedianInPlace(values);
 }
 struct Minimum { size_t index; double time, quality; };
 struct Curve {
@@ -33,7 +29,7 @@ struct Curve {
     }
 };
 Curve MakeCurve(const RecordingSession& session, const std::vector<MouseEvent>& events, size_t size, double step,
-    LatencyBinning binning) {
+    LatencyBinning binning, double interval) {
     Curve c;
     c.x.resize(size); c.y.resize(size); c.magnitude.resize(size); c.smooth.resize(size);
     std::vector<bool> covered(size);
@@ -47,7 +43,7 @@ Curve MakeCurve(const RecordingSession& session, const std::vector<MouseEvent>& 
         c.x[bin.index] = bin.x; c.y[bin.index] = bin.y;
         c.magnitude[bin.index] = std::hypot(bin.x, bin.y);
     }
-    const double gap = (std::max)(3.0, 6 * Interval(events, session.qpcFrequency));
+    const double gap = (std::max)(3.0, 6 * interval);
     for (size_t i = 1; i < events.size(); ++i) {
         const double begin = (events[i - 1].timestamp - session.startTimestamp) * 1000.0 / session.qpcFrequency;
         const double end = (events[i].timestamp - session.startTimestamp) * 1000.0 / session.qpcFrequency;
@@ -110,7 +106,7 @@ double MatchQuality(const Curve& a, const Minimum& ma, const Curve& b, const Min
         const size_t ia=ma.index+j, ib=mb.index+j;
         const double va=a.smooth[ia], vb=b.smooth[ib];
         sa+=va; sb+=vb; aa+=va*va; bb+=vb*vb; ab+=va*vb;
-        const double norm=std::hypot(a.x[ia],a.y[ia])*std::hypot(b.x[ib],b.y[ib]);
+        const double norm=a.magnitude[ia]*b.magnitude[ib];
         if (norm > 1) { ++active; if (a.x[ia]*b.x[ib]+a.y[ia]*b.y[ib] > norm*0.8) ++same; }
     }
     if (active < n/3 || same < active*0.8 || aa<=sa*sa/n || bb<=sb*sb/n) return 0;
@@ -184,13 +180,15 @@ LatencyFit Analyzer::FitLatency(const RecordingSession& session, int featureMode
             previous=event.timestamp;
         }
     }
-    const double interval=(std::max)(Interval(session.eventsA,session.qpcFrequency),Interval(session.eventsB,session.qpcFrequency));
+    const double intervalA = Interval(session.eventsA, session.qpcFrequency);
+    const double intervalB = Interval(session.eventsB, session.qpcFrequency);
+    const double interval = (std::max)(intervalA, intervalB);
     if (interval<=0 || interval>2) { fit.message="Report spacing is too large for this latency fit."; return fit; }
     fit.binMs=(std::max)(0.25,std::round(interval/0.125)*0.125);
     const double count=std::ceil((session.endTimestamp-session.startTimestamp)*1000.0/session.qpcFrequency/fit.binMs)+1;
     if (!std::isfinite(count) || count>2000000) { fit.message="Recording is too long for latency fitting. Use a shorter recording."; return fit; }
-    const auto a=MakeCurve(session,session.eventsA,static_cast<size_t>(count),fit.binMs,binning);
-    const auto b=MakeCurve(session,session.eventsB,static_cast<size_t>(count),fit.binMs,binning);
+    const auto a=MakeCurve(session,session.eventsA,static_cast<size_t>(count),fit.binMs,binning,intervalA);
+    const auto b=MakeCurve(session,session.eventsB,static_cast<size_t>(count),fit.binMs,binning,intervalB);
     std::vector<size_t> cycles;
     for (size_t i=0;i<a.minima.size();++i) {
         const auto& ma=a.minima[i];
@@ -230,10 +228,10 @@ LatencyFit Analyzer::FitLatency(const RecordingSession& session, int featureMode
     }
     std::vector<double> differences;
     for (const auto& match:fit.matches) differences.push_back(match.differenceMs);
-    const double middle=Median(differences);
+    const double middle=MedianInPlace(differences);
     std::vector<double> deviations;
     for (double d:differences) deviations.push_back(std::abs(d-middle));
-    const double limit=(std::max)(2*fit.binMs,3*1.4826*Median(deviations));
+    const double limit=(std::max)(2*fit.binMs,3*1.4826*MedianInPlace(deviations));
     std::vector<LatencyMatch> accepted;
     std::vector<size_t> acceptedCycles;
     for (size_t i=0;i<fit.matches.size();++i) if (std::abs(fit.matches[i].differenceMs-middle)<=limit) {
@@ -245,17 +243,17 @@ LatencyFit Analyzer::FitLatency(const RecordingSession& session, int featureMode
     for (size_t i=0;i<fit.matches.size();) {
         size_t j=i; std::vector<double> cycle;
         while (j<fit.matches.size() && acceptedCycles[j]==acceptedCycles[i]) cycle.push_back(fit.matches[j++].differenceMs);
-        votes.push_back(Median(cycle)); i=j;
+        votes.push_back(MedianInPlace(cycle)); i=j;
     }
     fit.matchedCycles=votes.size();
     if (votes.size()<3) {
         fit.message=std::format("Only {} matching cycles passed. At least three are required.",votes.size());
         return fit;
     }
-    fit.differenceMs=Median(votes);
+    fit.differenceMs=MedianInPlace(votes);
     deviations.clear();
     for (const auto& match:fit.matches) deviations.push_back(std::abs(match.differenceMs-fit.differenceMs));
-    fit.spreadMs=Median(deviations);
+    fit.spreadMs=MedianInPlace(deviations);
     if (fit.spreadMs>(std::max)(1.0,2*fit.binMs)) { fit.message="Matched features disagree. No reliable latency estimate."; return fit; }
     fit.valid=true;
     fit.message="Positive B-A means B appears later. This includes motion and application timing; it is not isolated USB latency.";

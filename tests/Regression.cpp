@@ -11,6 +11,7 @@
 #include <set>
 #include <stdexcept>
 #include <imgui.h>
+#include <imgui_internal.h>
 #include <implot.h>
 #include <implot_internal.h>
 #include <string_view>
@@ -20,6 +21,8 @@
 static void Check(bool condition, const char* message) {
     if (!condition) throw std::runtime_error(message);
 }
+
+static const auto testData = std::filesystem::path(__FILE__).parent_path() / "data";
 
 static void RunFramePacingChecks() {
     using Clock=std::chrono::steady_clock;
@@ -301,6 +304,12 @@ struct InputEngineRegressionAccess {
         engine.reset();
         // Exercise actual registration, idle waiting and shutdown without a visible window.
         engine = std::make_unique<InputEngine>();
+        engine->rawDeviceRegistrar_ = &Register;
+        failRegistration = true;
+        Check(!engine->Initialize() && engine->GetCaptureDiagnostics().lastError == ERROR_ACCESS_DENIED &&
+              !engine->inputThread_.joinable(), "Startup failure must preserve the Windows error and join the worker");
+        failRegistration = false;
+        engine->rawDeviceRegistrar_ = &RegisterRawInputDevices;
         Check(engine->Initialize() && engine->Start(), "Buffered input thread must initialize");
         auto registeredFlags = []() {
             RAWINPUTDEVICE devices[4]{};
@@ -372,6 +381,50 @@ struct AppRegressionAccess {
             Check(ImGui::GetDrawData()->TotalVtxCount>0,"Capture test summary must render");
         }
         ImGui::DestroyContext();
+    }
+
+    static void CheckPlotProcessing() {
+        App app;
+        auto& session = app.currentSession_;
+        session.qpcFrequency = 1000;
+        session.endTimestamp = 1000000000000;
+        session.eventsA = {{nullptr, 0, 2, 0}, {nullptr, session.endTimestamp, 0, -4}};
+        app.RebuildPlotData();
+        app.enableTimeBinning_ = false;
+        app.enableSmoothing_ = false;
+        for (int mode : {0, 1}) {
+            app.plotMode_ = mode;
+            const auto& curve = app.PrepareMovementPlot(false);
+            const auto& times = curve.times;
+            Check(times.size() > 2 && times.size() <= 102 && times.front() == 0 && times.back() == 1e12 &&
+                  std::is_sorted(times.begin(), times.end()), "Long gaps must use bounded, ordered plot points");
+            Check(curve.values.front() == 2 && curve.values[1] == 0, "Gap filling must preserve event values");
+            if (mode == 0) Check(curve.values.back() == 4 && curve.y.empty(), "Expected magnitude after gap");
+            else Check(curve.values.back() == 0 && curve.y.size() == times.size() && curve.y.back() == -4 &&
+                       curve.y[1] == 0, "Both axes must use the same gap boundaries");
+            const auto builds = curve.builds;
+            Check(app.PrepareMovementPlot(false).builds == builds, "Both plot modes must reuse cached data");
+            app.gapSampleIntervalMs_ = 0;
+            Check(app.PrepareMovementPlot(false).times.size() == 2, "Invalid gap spacing must skip interpolation");
+            app.gapSampleIntervalMs_ = 1;
+        }
+
+        session.eventsB = {{nullptr, 0, 1, -3}, {nullptr, 1, 3, 5}, {nullptr, 2, 8, 7}};
+        app.RebuildPlotData();
+        app.enableYScaleB_ = true;
+        app.yScaleB_ = 2;
+        app.enableSmoothing_ = true;
+        app.smoothingSamples_ = 2;
+        const auto& samples = app.PrepareMovementPlot(true);
+        Check(samples.values == std::vector<double>{2, 4, 11} && samples.y == std::vector<double>{-6, 2, 12},
+              "An even sample window must use exactly its width on both scaled axes");
+        app.smoothingMode_ = 1;
+        app.smoothingTimeMs_ = 2;
+        const auto& timed = app.PrepareMovementPlot(true);
+        Check(timed.times == std::vector<double>{0.5, 2} && timed.values == std::vector<double>{4, 16} &&
+              timed.y == std::vector<double>{2, 14}, "Both axes must use identical time windows");
+        app.plotMode_ = 0;
+        Check(app.PrepareMovementPlot(true).y.empty(), "Changing plot mode must invalidate the cache");
     }
 
     static void CheckMovementCache(const RecordingSession& session) {
@@ -479,7 +532,11 @@ struct AppRegressionAccess {
         Check(!app.librarySaveFailed_ && app.runsToKeep_.empty(),"Background library persistence must complete");
         Check(std::filesystem::exists(directory/L"Runs"/(key+".json")),"Ranked run must survive outside the autosave folder");
         Check(std::filesystem::exists(directory/L"Runs"/(secondKey+".json")),"All pending comparison recordings must be saved before the library");
+        app.deviceManager_->StartAssigningMouseA();
+        app.showPlotWindow_ = false;
         app.OpenRankedRun(key);
+        Check(!app.deviceManager_->IsAssigning() && app.showPlotWindow_ && app.fitMovementView_,
+              "Opening a retained run must cancel assignment and show the plot");
         Check(app.currentSession_.mouseB.name=="Test" && app.currentSession_.mouseB.pollingHz==4000,"Opening a retained run must restore identities");
         ImGui::CreateContext(); ImPlot::CreateContext();
         auto& io=ImGui::GetIO(); io.IniFilename=nullptr; io.DisplaySize=ImVec2(1280,1000); io.DeltaTime=1.f/60;
@@ -490,6 +547,31 @@ struct AppRegressionAccess {
             app.RenderMouseLibrary(); ImGui::End(); ImGui::Render();
             Check(ImGui::GetDrawData()->TotalVtxCount>0,"Mouse library page must render without a GPU");
         }
+        auto* rankingWindow=ImGui::FindWindowByName("Library UI");
+        auto renderRankings=[&](const char* activate) {
+            if (activate) ImGui::ActivateItemByID(rankingWindow->GetID(activate));
+            ImGui::NewFrame(); ImGui::Begin("Library UI"); app.RenderMouseLibrary(); ImGui::End(); ImGui::Render();
+        };
+        app.rankingFilter_.count=1;
+        renderRankings("Latest");
+        Check(app.rankingFilter_.mode==RankingFilter::Latest && app.savedRuns_.size()==2 &&
+              std::count_if(app.countedFor_.begin(),app.countedFor_.end(),[](auto mask){return mask!=0;})==1,
+              "Latest must limit the ranking and preserve the full history");
+        renderRankings("Best");
+        Check(app.rankingFilter_.mode==RankingFilter::Best && !app.libraryDirty_,"Best is a view setting only");
+        renderRankings("All");
+        Check(app.rankingFilter_.mode==RankingFilter::All && app.ranking_.front().recordings==2,
+              "All must restore the full ranking");
+        renderRankings("##Library filter");
+        io.AddInputCharactersUTF8("wireless");
+        renderRankings(nullptr);
+        const auto tableId=ImGui::GetIDWithSeed("Mouse ranking",nullptr,rankingWindow->GetID(1));
+        auto* table=ImGui::TableFindByID(tableId);
+        Check(table && table->CurrentRow==2,"The filter initially keeps the reference row");
+        renderRankings("Keep reference row");
+        Check(table->CurrentRow==1,"Filtering for wireless must allow hiding the wired row");
+        renderRankings("Keep reference row");
+        renderRankings("Clear");
         app.deleteKind_="mouse"; app.deleteId_=a; app.deleteLabel_="Reference";
         ImGui::NewFrame(); ImGui::Begin("Delete UI"); app.RenderLibraryDelete(); ImGui::End(); ImGui::Render();
         Check(app.mouseLibrary_.FindMouse(a)!=nullptr,"Opening delete confirmation must not delete data");
@@ -568,6 +650,55 @@ struct AppRegressionAccess {
         const auto* plot = plots.GetByIndex(0);
         Check(plot->Axes[ImAxis_X1].Range.Contains(match.timeA) && plot->Axes[ImAxis_X1].Range.Contains(match.timeB) &&
               plot->Axes[ImAxis_X1].Range.Size() < 50, "Selected match must center the movement plot");
+
+        // Exercise the real page controls without a desktop, GPU, or input thread.
+        app.deviceManager_ = std::make_unique<DeviceManager>();
+        app.inputEngine_ = std::make_unique<InputEngine>();
+        app.state_ = AppState::Ready;
+        const auto key = MouseLibrary::RecordingKey(app.currentSession_);
+        auto renderPage = [&](const char* title) {
+            for (int frame = 0; frame < 5; ++frame) {
+                ImGui::NewFrame();
+                app.RenderMainWindow();
+                ImGui::Render();
+            }
+            auto* root = ImGui::FindWindowByName("RLA Main");
+            Check(root && root->Active && root->ScrollMax.y == 0, "Navigation and status must stay fixed");
+            for (auto* child : root->DC.ChildWindows)
+                if (child->Active && child->ChildId == root->GetID(title)) return child;
+            throw std::runtime_error(std::string("Page not rendered: ") + title);
+        };
+        for (auto size : {ImVec2(1280,720), ImVec2(640,480)}) {
+            io.DisplaySize = size;
+            auto* page = renderPage("Recording page");
+            Check(page->ScrollMax.y == 0 && page->ScrollMax.x == 0, "Results and graph must fit the recording page");
+        }
+        auto* recording = renderPage("Recording page");
+        ImGui::ActivateItemByID(recording->GetID("Review / save result"));
+        auto* rankings = renderPage("Rankings page");
+        Check(app.showLibrary_ && app.libraryPage_ == 1 && !app.reviewResult_ &&
+              rankings->StateStorage.GetInt(rankings->GetID("Check recording labels and save result")) != 0,
+              "Review must open the recording labels on the rankings page");
+        app.libraryPage_ = 0;
+        auto* library = renderPage("Library page");
+        ImGui::ActivateItemByID(library->GetID("Assign mice"));
+        renderPage("Recording page");
+        Check(!app.showLibrary_ && app.showDevices_ && MouseLibrary::RecordingKey(app.currentSession_) == key,
+              "Returning to device setup must preserve the open recording");
+        app.ShowRecording(session);
+        Check(!app.showDevices_ && app.showPlotWindow_, "Opening a recording must make space for the plot");
+        app.ShowRecording({});
+        auto* welcome = renderPage("Recording page");
+        Check(welcome->ScrollMax.y == 0 && !welcome->DC.ChildWindows.empty(), "Initial setup must fit a small window");
+        auto* setup = welcome->DC.ChildWindows.front();
+        Check(setup->DC.ChildWindows.Size == 2, "Setup must show both device controls");
+        auto* reference = setup->DC.ChildWindows.front();
+        ImGui::ActivateItemByID(reference->GetID("Assign A"));
+        renderPage("Recording page");
+        Check(app.deviceManager_->IsAssigningMouseA(), "Assign A must start reference assignment");
+        ImGui::ActivateItemByID(reference->GetID("Cancel"));
+        renderPage("Recording page");
+        Check(!app.deviceManager_->IsAssigning() && app.state_ == AppState::Idle, "Cancel must stop assignment");
         ImPlot::DestroyContext(); ImGui::DestroyContext();
         app.StartLatencyAnalysis();
         app.RebuildPlotData(); // Simulate loading a new recording while the worker runs.
@@ -720,23 +851,19 @@ struct AppRegressionAccess {
         Check(std::abs(app.liveVelocitiesA_[0] - 500000.0) < 0.01,
               "Movement magnitude must not overflow");
 
-        std::vector<double> times, values;
-        app.timeWeightedBins_ = false; // Original whole-event totals remain available.
-        app.ApplyTimeBinning(session.eventsA, session.startTimestamp, times, values, 1.0);
-        Check(times.size() == 2 && times[0] == 1.5 && times[1] == 2.5,
-              "Time binning must use the saved frequency");
-        Check(std::abs(values[0] - 500000.0) < 0.01, "Binned magnitude must not overflow");
-        app.InterpolateGaps({0, 1e12}, {2, 4}, times, values, 5, 1);
-        Check(times.size() <= 102 && times.front() == 0 && times.back() == 1e12 &&
-              std::is_sorted(times.begin(), times.end()), "Long idle gaps must have bounded, ordered plot points");
-        Check(values.front() == 2 && values.back() == 4 && values[1] == 0, "Gap filling must preserve event values");
-        app.InterpolateGaps({0, 10}, {2, 4}, times, values, 5, 0);
-        Check(times.size() == 2, "Invalid interpolation spacing must not loop forever");
+        app.timeWeightedBins_ = false;
+        app.enableSmoothing_ = false;
+        app.timeBinMs_ = 1;
+        const auto& bins = app.PrepareMovementPlot(false);
+        Check(bins.times == std::vector<double>{1.5, 2.5}, "Time binning must use the saved frequency");
+        Check(std::abs(bins.values[0] - 500000.0) < 0.01, "Binned magnitude must not overflow");
 
         app.deviceManager_ = std::make_unique<DeviceManager>();
         app.inputEngine_ = std::make_unique<InputEngine>();
         const auto mouse = reinterpret_cast<HANDLE>(static_cast<uintptr_t>(1));
         app.deviceManager_->StartAssigningMouseA();
+        Check(!app.deviceManager_->ProcessEvent({nullptr, 0, 1000, 0}) && app.deviceManager_->IsAssigning(),
+              "A missing device handle must not finish assignment");
         app.deviceManager_->ProcessEvent({mouse, 0, 1000, 0});
         app.deviceManager_->StartAssigningMouseB();
         app.analysisResult_.valid = true;
@@ -1137,7 +1264,7 @@ static void RunDataAgeChecks() {
     // Saved hardware recording: 500 Hz A, 8 kHz B. The time-weighted result
     // must match the value saved by the build before data age was added.
     DataStore store;
-    const auto sample = store.LoadFromJson("tests/data/latency-500hz-8000hz.json");
+    const auto sample = store.LoadFromJson(testData / "latency-500hz-8000hz.json");
     Check(sample.has_value(), "The saved latency sample must load");
     const auto saved = Analyzer::FitLatency(*sample);
     const auto savedAge = Analyzer::FitLatency(*sample, 4, LatencyBinning::Arrival);
@@ -1151,6 +1278,97 @@ static void RunDataAgeChecks() {
     Check(savedAge.valid && std::abs(saved.differenceMs - savedAge.differenceMs - 0.9375) < 0.25,
           "The saved 500 Hz recording must show the expected data age offset");
     std::cout << "Pipeline and data age checks passed.\n";
+}
+
+static void RunRankingFilterChecks() {
+    using namespace RLA;
+    MouseLibrary library;
+    const auto ref=library.AddSetup(library.AddMouse("Reference"),"Wired",1000,"");
+    const auto mouse=library.AddMouse("Test");
+    const auto test=library.AddSetup(mouse,"Wireless",1000,"");
+    const auto other=library.AddSetup(mouse,"Wired",1000,"");
+    auto session=LatencySession();
+    LatencyFit fit; fit.valid=true; fit.binMs=.25; fit.matchedCycles=20;
+    auto add=[&](const std::string& a,const std::string& b,double delta,double angleDeg=10) {
+        ++session.endTimestamp;
+        session.mouseA=library.Identity(a); session.mouseB=library.Identity(b);
+        fit.differenceMs=delta;
+        const OrientationFit angle{std::isfinite(angleDeg),angleDeg};
+        Check(library.AddComparison(session,fit,LatencyMethod::Pipeline,&angle),"Store ranking filter sample");
+    };
+    // Test minus reference is 2, -1, 4 in one placement, 3 in the other.
+    add(ref,test,2); add(test,ref,1,-10); add(ref,test,4); add(test,ref,-3);
+    add(ref,test,-10); library.SetEnabled(4,false);
+    add(ref,other,8);
+    auto rank=[&](RankingFilter filter,int method=LatencyMethod::PipelineRanking) {
+        return library.Ranking(method,true,filter);
+    };
+    auto row=[](const auto& rows,const std::string& id) -> const MouseRank& {
+        for (const auto& r : rows) if (r.setupId==id) return r;
+        throw std::runtime_error("Missing filtered setup");
+    };
+    const auto all=rank({}), latest=rank({RankingFilter::Latest,2}), best=rank({RankingFilter::Best,2});
+    Check(row(all,ref).reference && row(all,test).recordings==4 && row(all,test).relativeMs==2.5,
+          "All must use every enabled run");
+    const auto& l=row(latest,test);
+    Check(l.recordings==2 && l.relativeMs==3.5 && l.direct.fastestMs==3 && l.direct.latestMs==3 &&
+          l.direct.latestKey==library.Comparisons()[3].recordingKey && l.correctedPairs==1,
+          "Latest must use save order, signed results and only the selected placements");
+    const auto& b=row(best,test);
+    Check(b.recordings==2 && b.relativeMs==1 && b.direct.fastestMs==-1 && b.direct.latestMs==3 && b.correctedPairs==1 &&
+          row(best,other).recordings==1 && row(best,other).relativeMs==8 && row(best,other).correctedPairs==0,
+          "Best must match opposite placements after A/B reversal and flag an uncorrectable setup");
+    const auto one=rank({RankingFilter::Best,1},LatencyMethod::DataAge);
+    Check(row(one,test).place==1 && row(one,ref).relativeMs==.5 && row(one,test).correctedPairs==1 &&
+          row(one,test).selectedIndices==std::vector<size_t>{1},
+          "Best 1 must correct calculated data age with the enabled placement medians");
+    add(ref,other,8); add(ref,other,8); add(test,other,5.5);
+    const auto linked=rank({RankingFilter::Latest,1});
+    Check(row(linked,test).recordings==1 && row(linked,test).direct.recordings==0 &&
+          std::abs(row(linked,test).relativeMs-2.5)<1e-8 && std::abs(row(linked,other).relativeMs-8)<1e-8,
+          "A single limit must span all opponents and preserve the common reference");
+    const auto normalized=library.Ranking(LatencyMethod::PipelineRanking,false,{RankingFilter::Best,2});
+    Check(std::abs(row(normalized,test).relativeMs-.5)<1e-8 && row(normalized,test).direct.recordings==2,
+          "A large lead over a slow opponent must not outrank a faster result against the reference");
+    const auto unlimited=rank({RankingFilter::Latest,100});
+    Check(row(unlimited,test).recordings==5 && library.Comparisons().size()==9 && !library.Comparisons()[4].enabled,
+          "A large limit must use all available runs without changing history");
+
+    // All four fastest raw results favor the same placement. The placement
+    // medians are 2.5 and 10, so each side moves 3.75 ms towards the center.
+    const auto tilted=library.AddSetup(library.AddMouse("Tilted"),"Wireless",1000,"");
+    auto typical=[&](const auto& rows) { return row(rows,tilted).relativeMs-row(rows,ref).relativeMs; };
+    add(ref,tilted,1); add(tilted,ref,-2,-10); add(ref,tilted,3); add(ref,tilted,4);
+    add(tilted,ref,-6,10); add(ref,tilted,10,-10); add(ref,tilted,10,-10); add(ref,tilted,12,-10);
+    const auto four=rank({RankingFilter::Best,4});
+    const auto& balanced=row(four,tilted);
+    Check(balanced.recordings==4 && balanced.correctedPairs==1 && std::abs(typical(four)-4.75)<1e-8 &&
+          balanced.direct.fastestMs==1 && balanced.direct.latestMs==10,
+          "Best 4 must take two runs of each placement and keep direct values raw");
+    const auto three=rank({RankingFilter::Best,3});
+    Check(row(three,tilted).recordings==3 && std::abs(typical(three)-3.75)<1e-8,
+          "Best 3 must fill the odd slot by corrected latency");
+    const auto single=rank({RankingFilter::Best,1});
+    Check(row(single,tilted).direct.fastestMs==6 && std::abs(typical(single)-2.25)<1e-8,
+          "Best 1 must select by corrected latency even when a different raw result is faster");
+    const auto recent=rank({RankingFilter::Latest,1});
+    Check(row(recent,tilted).direct.latestMs==12 && std::abs(typical(recent)-8.25)<1e-8,
+          "Latest must keep the newest recording and correct its placement");
+    const auto raw=library.Ranking(LatencyMethod::PipelineRanking,false,{RankingFilter::Best,4});
+    Check(row(raw,tilted).correctedPairs==0 && std::abs(typical(raw)-2.5)<1e-8,
+          "Disabling placement correction must restore selection by raw latency");
+    add(ref,tilted,-100,2); add(ref,tilted,-200,std::numeric_limits<double>::quiet_NaN());
+    const auto missing=rank({RankingFilter::Best,4});
+    Check(std::abs(typical(missing)-4.75)<1e-8 && row(missing,tilted).direct.fastestMs==1,
+          "Unassigned angles must not displace runs with known opposite placements");
+    add(other,tilted,-20); add(tilted,other,20);
+    const auto opponents=rank({RankingFilter::Best,2});
+    Check(row(opponents,tilted).recordings==2 && row(opponents,tilted).direct.recordings==0 &&
+          row(opponents,tilted).correctedPairs==1,
+          "Best must compare complete matches across opponents, including a match with zero shift");
+    const auto sparse=rank({RankingFilter::Best,4});
+    Check(row(sparse,other).recordings==2 && row(sparse,other).correctedPairs==1,
+          "Uncorrectable opponents must not fill a corrected setup's remaining slots");
 }
 
 static void RunMouseLibraryChecks() {
@@ -1232,6 +1450,17 @@ static void RunMouseLibraryChecks() {
     auto row=[&](const std::string& id)->const MouseRank& { for (const auto& r:ranks) if (r.setupId==id) return r; throw std::runtime_error("Rank missing"); };
     Check(std::abs(row(sa).relativeMs)<1e-8 && std::abs(row(sb).relativeMs-2)<1e-8 && std::abs(row(sc).relativeMs-5)<1e-8,
           "Relative ranking must solve consistent comparison paths and resist a pair outlier");
+    Check(std::count_if(ranks.begin(), ranks.end(), [](const auto& r) { return r.reference; }) == 2,
+          "Each connected group must have exactly one reference");
+    for (const auto& reference : ranks) {
+        if (!reference.reference) continue;
+        for (const auto& r : ranks) if (r.group == reference.group) {
+            const auto direct = library.DirectRuns(r.setupId, reference.setupId, 2);
+            Check(r.direct.recordings == direct.recordings && r.direct.fastestKey == direct.fastestKey &&
+                  r.direct.latestKey == direct.latestKey && r.direct.fastestMs == direct.fastestMs &&
+                  r.direct.latestMs == direct.latestMs, "Cached summaries must agree with direct runs for each group");
+        }
+    }
     Check(row(sa).group==row(sc).group && row(wiredB).group!=row(sa).group && std::abs(row(slowerB).relativeMs)<1e-8,
           "Disconnected comparison groups must never receive a shared rank");
     fit.differenceMs=8;
@@ -1362,9 +1591,9 @@ static void RunAutosaveChecks() {
     using namespace RLA;
     const auto directory = std::filesystem::temp_directory_path() / (L"RLA-autosave-test-" + std::to_wstring(GetCurrentProcessId()));
     std::filesystem::create_directories(directory);
-    const auto manual = directory / L"manual.json";
+    const auto manual = directory / L"RLA-autosave-manual.json";
     { std::ofstream file(manual); file << "keep me"; }
-    const auto child = directory / L"RLA-autosave-subdirectory.json";
+    const auto child = directory / L"RLA-autosave-20261211-123456-789-1-2.json";
     std::filesystem::create_directory(child);
     auto wait = [](Autosave& archive) {
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
@@ -1487,6 +1716,53 @@ static void RunPlacementChecks() {
     std::error_code ignored; std::filesystem::remove_all(directory, ignored);
 }
 
+
+static void RunEnvironmentChecks() {
+    using namespace RLA;
+    Environment::CpuTimes start{100, 200, 100, true}, end{150, 300, 200, true};
+    Check(std::abs(Environment::CpuLoadPercent(start, end) - 75) < 1e-9, "CPU load must count kernel time without idle time");
+    Check(Environment::CpuLoadPercent(end, start) < 0 && Environment::CpuLoadPercent({}, end) < 0, "Invalid CPU readings must be unknown");
+    const auto matched = Environment::MatchKnownPrograms({"Synergy.exe", "explorer.exe", "AutoHotkey64.exe", "synergy-core.exe"});
+    Check(matched == std::vector<std::string>{"AutoHotkey", "Synergy"}, "Known programs must match case-insensitively, once per name");
+    Check(Environment::InstanceIdFromPath(L"\\\\?\\HID#VID_36A7&PID_A866&MI_00#b&143ad9a1&0&0000#{378de44c-56ef-11d1-bc8c-00a0c91405dd}") ==
+          L"HID\\VID_36A7&PID_A866&MI_00\\b&143ad9a1&0&0000", "Device paths must convert to instance IDs");
+    RecordingSession session = LatencySession();
+    Environment::CpuTimes cpu;
+    Environment::Begin(session, cpu);
+    Environment::End(session, cpu);
+    const auto& e = session.environment;
+    Check(e.available && !e.windowsVersion.empty() && e.timerResolutionMs > 0 && e.usbHubsA == -1,
+          "A snapshot must read this PC and leave unknown devices unknown");
+    std::cout << "Environment: " << Environment::Summary(e) << '\n';
+    const auto directory = std::filesystem::temp_directory_path() / (L"RLA-environment-" + std::to_wstring(GetCurrentProcessId()));
+    std::filesystem::create_directories(directory);
+    const auto path = directory / L"session.json";
+    session.environment.knownPrograms = {"Synergy"}; session.environment.usbControllerA = "Test controller";
+    session.environment.usbControllerIdA = "PCI\\VEN_1"; session.environment.usbHubsA = 2; session.environment.cpuLoadPercent = 12.5;
+    DataStore store;
+    Check(store.SaveToJson(path, session, {}, L"Mouse A", L"Mouse B"), "Session with environment must save");
+    auto loaded = store.LoadFromJson(path);
+    Check(loaded && loaded->environment.available && loaded->environment.knownPrograms == session.environment.knownPrograms &&
+          loaded->environment.usbControllerIdA == "PCI\\VEN_1" && loaded->environment.usbHubsA == 2 &&
+          std::abs(loaded->environment.cpuLoadPercent - 12.5) < 1e-9 && loaded->environment.windowsVersion == e.windowsVersion,
+          "Environment must survive save and load");
+    Check(MouseLibrary::RecordingKey(*loaded) == MouseLibrary::RecordingKey(session), "Environment must not change the recording identity");
+    session.environment.cpuLoadPercent = 101;
+    Check(!store.SaveToJson(path, session, {}, L"Mouse A", L"Mouse B"), "Invalid CPU load must fail before saving");
+    loaded = store.LoadFromJson(path);
+    Check(loaded && loaded->environment.cpuLoadPercent == 12.5, "Failed saves must preserve the previous recording");
+    session.environment = {};
+    Check(store.SaveToJson(path, session, {}, L"Mouse A", L"Mouse B"), "Saving without environment must succeed");
+    loaded = store.LoadFromJson(path);
+    Check(loaded && !loaded->environment.available, "Recordings without environment must load without it");
+    MouseLibrary library; library.recordEnvironment = true;
+    Check(library.Save(directory / L"mice.json").empty(), "Library must save the environment option");
+    MouseLibrary reloaded; std::string error;
+    Check(reloaded.Load(directory / L"mice.json", error) && reloaded.recordEnvironment && !MouseLibrary{}.recordEnvironment,
+          "The environment option must persist and be off by default");
+    std::error_code ignored; std::filesystem::remove_all(directory, ignored);
+}
+
 int main(int argc, char** argv) {
     try {
         if (argc > 1 && std::string_view(argv[1]) == "--soak") {
@@ -1494,8 +1770,7 @@ int main(int argc, char** argv) {
             if (argc>3) { RLA::DataStore store; auto loaded=store.LoadFromJson(argv[3]); Check(loaded.has_value(),"Could not load soak recording"); session=std::move(*loaded); }
             RLA::AppRegressionAccess::RunSoak(session, argc > 2 ? std::stoi(argv[2]) : 360); return 0;
         }
-        // Optional targeted check on a local recording. The only recording in
-        // the repository is the fixed sample in tests/data. The expected manual scale is supplied by the user.
+        // Optional targeted check on a local recording with a user-supplied scale.
         if (argc > 1) {
             RLA::DataStore store;
             const auto recording = store.LoadFromJson(argv[1]);
@@ -1532,13 +1807,16 @@ int main(int argc, char** argv) {
         RLA::InputEngineRegressionAccess::Run();
         RunWindowMessageChecks();
         RunFramePacingChecks();
+        RLA::AppRegressionAccess::CheckPlotProcessing();
         RLA::AppRegressionAccess::CheckMovementCache(LatencySession());
         RLA::AppRegressionAccess::RunCaptureTest();
         RLA::RendererRegressionAccess::Run();
         RunLatencyChecks();
         RunDataAgeChecks();
         RunMouseLibraryChecks();
+        RunRankingFilterChecks();
         RunPlacementChecks();
+        RunEnvironmentChecks();
         RunAutosaveChecks();
         RunBinningChecks();
         RunTimingPauseChecks();
@@ -1548,8 +1826,8 @@ int main(int argc, char** argv) {
         const auto directory = std::filesystem::temp_directory_path() /
             (L"RLA-regression-" + std::to_wstring(GetCurrentProcessId()));
         std::filesystem::create_directories(directory);
-        const auto path = directory / L"session.json";
-        const auto csv = directory / L"session.csv";
+        const auto path = directory / L"Messung-\u9f20\u6807.json";
+        const auto csv = directory / L"Messung-\u9f20\u6807.csv";
         const auto invalidPath = directory / L"invalid.json";
         RecordingSession session;
         session.startTimestamp = 100;
@@ -1581,6 +1859,25 @@ int main(int argc, char** argv) {
 
         json baseline;
         { std::ifstream input(path); input >> baseline; }
+        {
+            auto changed = session;
+            changed.eventsA[0].deltaX = 0;
+            Check(!store.SaveToJson(path, changed, {}, L"A", L"B", SaveMode::CreateNew),
+                  "An autosave collision must never replace a file");
+            changed.mouseA.name = std::string(1, static_cast<char>(0xff));
+            Check(!store.SaveToJson(path, changed, {}, L"A", L"B"), "Malformed UTF-8 must fail during serialization");
+            json unchanged;
+            { std::ifstream input(path); input >> unchanged; }
+            Check(unchanged == baseline, "Serialization failure must preserve the previous file");
+            const HANDLE lock = CreateFileW(csv.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+                                            OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+            Check(lock != INVALID_HANDLE_VALUE, "CSV test must be able to hold a read lock");
+            const bool replaced = store.ExportToCsv(csv, changed);
+            CloseHandle(lock);
+            Check(!replaced && !store.GetLastError().empty(), "A blocked replacement must report failure");
+            for (const auto& entry : std::filesystem::directory_iterator(directory))
+                Check(entry.path().extension() != L".part", "Failed writes must clean up temporary files");
+        }
         auto reject = [&](json document) {
             { std::ofstream output(invalidPath); output << document; }
             Check(!store.LoadFromJson(invalidPath), "Invalid session must be rejected");
@@ -1592,13 +1889,18 @@ int main(int argc, char** argv) {
         invalid = baseline; invalid["session"]["qpcFrequency"] = 0; reject(invalid);
         invalid = baseline; invalid["session"]["qpcFrequency"] = 0.5; reject(invalid);
         invalid = baseline; invalid["eventsA"] = json::object(); reject(invalid);
+        invalid = baseline; invalid["mouseA"]["eventCount"] = 1; reject(invalid);
+        invalid = baseline; invalid["mouseA"]["profile"]["pollingHz"] = -1; reject(invalid);
         invalid = baseline; invalid["eventsA"][0]["dx"] = 2147483648LL; reject(invalid);
         invalid = baseline; invalid["eventsA"][0]["t"] = 99; reject(invalid);
         invalid = baseline; invalid["eventsA"][1]["t"] = 100; reject(invalid);
         invalid = baseline; invalid["eventsA"][1]["t"] = 111; reject(invalid);
         Check(store.LoadFromJson(path).has_value() && store.GetLastError().empty(),
               "A successful operation must clear the previous error");
-        Check(store.LoadFromJson("session.json").has_value(), "Existing repository session must still load");
+        const auto legacy = store.LoadFromJson(testData / "legacy-v1.json");
+        Check(legacy && legacy->eventsA.size() == 6735 && legacy->eventsB.size() == 6766 &&
+              !legacy->capture.available && legacy->mouseA.setupId.empty(),
+              "Original v1 sessions without profiles or capture diagnostics must still load");
 
         // Invalid export must leave an existing file intact.
         session.qpcFrequency = 0;

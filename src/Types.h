@@ -73,6 +73,16 @@ struct RecordingMouse {
     int pollingHz = 0; // Estimated from recorded movement; zero means unspecified.
 };
 
+// Optional recording environment (see Environment.h). available=false when not recorded.
+struct EnvironmentSnapshot {
+    bool available = false;
+    std::string windowsVersion, powerPlan;
+    double cpuLoadPercent = -1, timerResolutionMs = -1;
+    std::vector<std::string> knownPrograms; // Display names of matched programs.
+    std::string usbControllerA, usbControllerB, usbControllerIdA, usbControllerIdB;
+    int usbHubsA = -1, usbHubsB = -1;
+};
+
 struct RecordingSession {
     int64_t startTimestamp = 0;
     int64_t endTimestamp = 0;
@@ -84,6 +94,7 @@ struct RecordingSession {
     int captureTestMode = 0; // 0: ordinary, 1: live plot, 2: hidden no plot, 3: foreground no plot; schedule v1.
     bool testCursorConfined = false;
     uint64_t testStartDrops = 0, testStartErrors = 0;
+    EnvironmentSnapshot environment;
 };
 
 } // namespace RLA

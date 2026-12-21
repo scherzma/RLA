@@ -34,6 +34,9 @@
     <ClCompile Include="src\DeviceManager.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
+    <ClCompile Include="src\Environment.cpp"><Filter>Source Files</Filter></ClCompile>
+    <ClCompile Include="src\Plots.cpp"><Filter>Source Files</Filter></ClCompile>
+    <ClCompile Include="src\RecordingUI.cpp"><Filter>Source Files</Filter></ClCompile>
     <ClCompile Include="src\InputEngine.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
@@ -58,6 +61,11 @@
     <ClInclude Include="src\DeviceManager.h">
       <Filter>Header Files</Filter>
     </ClInclude>
+    <ClInclude Include="src\Environment.h"><Filter>Header Files</Filter></ClInclude>
+    <ClInclude Include="src\FileOutput.h"><Filter>Header Files</Filter></ClInclude>
+    <ClInclude Include="src\Statistics.h"><Filter>Header Files</Filter></ClInclude>
+    <ClInclude Include="src\Text.h"><Filter>Header Files</Filter></ClInclude>
+    <ClInclude Include="src\Ui.h"><Filter>Header Files</Filter></ClInclude>
     <ClInclude Include="src\InputEngine.h">
       <Filter>Header Files</Filter>
     </ClInclude>

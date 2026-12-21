@@ -8,6 +8,7 @@
 #include "DataStore.h"
 #include "Autosave.h"
 #include "MouseLibrary.h"
+#include "Environment.h"
 
 #include <memory>
 #include <string>
@@ -22,6 +23,7 @@ public:
 
     // Initialize the application with window handle
     bool Initialize(HWND hwnd, int width, int height);
+    const std::string& StatusMessage() const { return statusMessage_; }
 
     // Main update loop - call each frame
     void Update();
@@ -52,14 +54,19 @@ private:
     void RenderCaptureTest();
     int captureTestChoice_ = 3;
     void RenderPlotPanel();
+    void RenderDisplayControls();
     void RenderScaleControls();
     void ApplyAutoScaleB();
     void RenderLatencyControls();
+    void RenderLatencyResults();
+    void RenderMatchControls();
     void StartLatencyAnalysis();
     void PollLatencyAnalysis();
     void ResetLatencyAnalysis();
     void RenderAutosaveControls();
     void RenderMouseLibrary();
+    void RenderProfiles();
+    void RenderRankings();
     bool SetupCombo(const char* label, std::string& selection, bool identityOnly = false);
     void RenderLibraryDelete();
     void DetectLiveRates();
@@ -86,6 +93,7 @@ private:
     // File operations
     void SaveSession();
     void LoadSession();
+    void ShowRecording(RecordingSession session);
     void ExportCsv();
     void RebuildPlotData();
 
@@ -98,7 +106,6 @@ private:
     std::unique_ptr<Renderer> renderer_;
     std::unique_ptr<InputEngine> inputEngine_;
     std::unique_ptr<DeviceManager> deviceManager_;
-    std::unique_ptr<Analyzer> analyzer_;
     std::unique_ptr<DataStore> dataStore_;
     std::unique_ptr<Autosave> autosave_;
     std::string autosaveError_;
@@ -112,9 +119,13 @@ private:
     std::deque<RecordingSession> runsToKeep_;
     std::string libraryMessage_, comparisonMessage_;
     std::vector<MouseRank> ranking_;
+    std::vector<ResultRow> savedRuns_;
+    std::vector<bool> mostStable_;
+    std::vector<unsigned char> countedFor_; // Limited ranking, per comparison. Bit 0 for A, bit 1 for B.
     bool showSinglePlacement_ = false;
     bool placementCorrection_ = true; // Ranking uses PlacementBalance for pairs with both placements.
     int rankingView_ = 0; // 0: data age (arrival time, default), 1: pipeline (time-weighted)
+    RankingFilter rankingFilter_;
     std::string editMouse_, editSetup_, setupParent_;
     char mouseName_[161]{}, setupLabel_[161]{};
     int connectionIndex_ = 1;
@@ -133,6 +144,7 @@ private:
     bool shouldQuit_ = false;
     HWND hwnd_ = nullptr;
     bool keepCursorInWindow_ = true;
+    Environment::CpuTimes environmentCpu_; // CPU reading at the start of a recording with environment.
     bool cursorConfined_ = false;
     RECT cursorClip_{};
     bool rawCaptureMode_ = true;
@@ -159,6 +171,8 @@ private:
 
     // UI state
     bool showPlotWindow_ = true;
+    bool showDevices_ = false;
+    bool reviewResult_ = false;
 
     // Live plotting data (updated during recording)
     std::vector<double> liveTimesA_;
@@ -206,7 +220,7 @@ private:
     struct MovementKey {
         uint64_t revision;
         size_t events;
-        bool binning, weighted, fillGaps, smoothing;
+        bool xy, binning, weighted, fillGaps, smoothing;
         float binMs, gapMs, gapStep, smoothMs, scale;
         int smoothMode, samples;
         bool operator==(const MovementKey&) const = default;
@@ -216,7 +230,7 @@ private:
         bool valid=false;
         size_t builds=0;
         std::chrono::steady_clock::time_point updatedAt{};
-        std::vector<double> times, values;
+        std::vector<double> times, values, y; // values holds magnitude or X. Y is used only in X/Y mode.
     };
     MovementCache movementA_, movementB_;
     const MovementCache& PrepareMovementPlot(bool mouseB);
@@ -227,21 +241,6 @@ private:
 
     // Plot mode: 0 = Movement magnitude, 1 = Raw X/Y Deltas, 2 = Event timing
     int plotMode_ = 0;
-
-    // Time binning helper functions
-    void ApplyTimeBinning(const std::vector<MouseEvent>& events, int64_t startTimestamp,
-                          std::vector<double>& outTimes, std::vector<double>& outVelocities, double binMs);
-
-    // Smoothing helper functions
-    void ApplyMovingAverageSmoothing(const std::vector<double>& times, const std::vector<double>& values,
-                                     std::vector<double>& outTimes, std::vector<double>& outValues, int windowSize);
-    void ApplyTimeWindowSmoothing(const std::vector<double>& times, const std::vector<double>& values,
-                                  std::vector<double>& outTimes, std::vector<double>& outValues, double windowMs);
-
-    // Gap interpolation helper function (fills time gaps with zero-velocity points)
-    void InterpolateGaps(const std::vector<double>& times, const std::vector<double>& values,
-                         std::vector<double>& outTimes, std::vector<double>& outValues,
-                         double gapThresholdMs, double sampleIntervalMs);
 
     // Status message
     std::string statusMessage_;

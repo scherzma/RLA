@@ -2,7 +2,7 @@
 
 Compare the input latency of two mice on Windows, side by side, from one recording.
 
-Move both mice together. RLA records every report from each mouse with a high-resolution timestamp. It then finds the same movement in both curves and measures how much later one mouse delivers it than the other. Results are kept per mouse, connection, and polling rate, and are ranked in a library.
+Move both mice together. RLA timestamps the movement reports that Windows delivers. It finds matching movements in both curves and estimates which mouse reports them first. The library stores and ranks results by mouse, connection, and polling rate.
 
 **[Download for Windows x64](https://github.com/scherzma/RLA/releases/latest)** · [Installation guide](docs/INSTALL.md) · [Build from source](docs/BUILD.md) · [Technical details](docs/TECHNICAL.md)
 
@@ -19,11 +19,13 @@ Move both mice together. RLA records every report from each mouse with a high-re
 ## Quick start
 
 1. Download **RLA-*version*-windows-x64.zip** from [Releases](https://github.com/scherzma/RLA/releases/latest), extract it, and open **RLA.exe**. Windows 10 or 11, x64, DirectX 11.
-2. **Assign A and B.** Click **Assign**, then move only that mouse. Use **Mouse settings** to name it and select wired or wireless.
-3. **Start Recording.** Hold both mice in one hand, press them together, and move them back and forth through several smooth cycles.
+2. **Assign A and B.** Select **Assign A**. Move only the reference mouse. When RLA asks for B, move only the test mouse. Use **Mouse settings** to name each mouse and set its connection.
+3. **Start recording.** Hold both mice in one hand, press them together, and move them back and forth through several smooth cycles.
 4. **Stop** with a click or Esc. The recording is saved automatically.
 5. **Analyze latency.** RLA shows both results, names the faster mouse, and gives the spread and the number of matched cycles. Linked mice are analyzed and ranked automatically.
-6. **Inspect.** **Previous**, **Next**, and **Zoom to match** step through the matched points on the graph.
+6. **Inspect the graph.** Use **Previous**, **Next**, and **Zoom to match**. In a narrow window, open **Matches** first. Select **Fit view** to see the full recording again.
+
+Select **Load session** to open an existing recording. Use **Mouse library** to manage profiles. Open **Rankings** to compare saved results. Select **Recording** to return to the graph.
 
 The [installation guide](docs/INSTALL.md) covers updates, saved files, and troubleshooting.
 
@@ -57,7 +59,7 @@ For B-A: **Data age = Pipeline + (T_B - T_A) / 2**.
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | Mean sampling age T/2 | 4 ms | 2 ms | 1 ms | 0.5 ms | 0.25 ms | 0.125 ms | 0.0625 ms |
 
-Example: A at 8000 Hz, B at 500 Hz. If both have the same pipeline delay, Pipeline shows about 0 ms, and Data age shows B about (2 - 0.125) / 2 = 0.94 ms later. The regression checks verify this relation with synthetic recordings at 500 to 8000 Hz to within 0.01 ms. In 32 real recordings with both results, measured Data age minus Pipeline matched (T_B - T_A) / 2 with a median deviation of 0.017 ms.
+With A at 8000 Hz and B at 500 Hz, equal pipeline delays give a Pipeline result near 0 ms. Data age puts B about (2 - 0.125) / 2 = 0.94 ms later. The [regression checks](tests/Regression.cpp) allow an error below 0.05 ms for each result on synthetic recordings from 500 to 8000 Hz. In [32 real recordings](docs/TECHNICAL.md), measured Data age minus Pipeline matched (T_B - T_A) / 2 with a median deviation of 0.017 ms.
 
 ## Library and rankings
 
@@ -68,15 +70,17 @@ Use one name for each physical mouse and link its wired and wireless connections
 ![Rankings: both results of the latest recording, the Result selector, and the Data age ranking against a reference.](docs/images/rankings.png)
 
 - **Result:** **Data age** (default) or **Pipeline**. They are ranked separately.
+- **Runs per setup** defaults to **All**. Choose **Latest** for the most recently saved runs or **Best** for the lowest latencies. The number limits the total runs per setup across all comparison mice. **Saved runs > Counts for** shows which setup uses each run.
+- Type `wireless` or `wireless 2000` in the filter. Clear **Keep reference row** to hide a reference that does not match. The filter keeps the original places and time differences.
 - Recordings saved before Data age existed get a calculated Data age: their Pipeline result + (T_B - T_A) / 2 from the detected Hz. **Saved runs** marks these as *calc.*; opening and analyzing a run measures it.
-- **Correct for mouse placement** (on by default): for a mouse pair with runs in both placements, Typical uses the mean of the two placement medians. See **Placement** under Measurement limits.
-- **Typical** combines all enabled runs and sets the order. **Fastest run** and **Latest run** are single runs against the named reference. Click one to open its recording.
+- **Correct for mouse placement** is on by default. **Best 4** takes two runs from each placement when possible. RLA matches opposite placements against the same setup. It fills any extra slots by corrected latency. An asterisk in **Runs** marks results that lack a full correction. Check **Mouse placement** and record the same pair with the mice on opposite sides.
+- **Typical** combines the selected runs and sets the order. **Fastest run** and **Latest run** show selected runs against the named reference. Click one to open its recording.
 
-**Negative means faster, positive means slower.** Separate tables appear only when no comparison connects their mice. The screenshots show real results from one library, not a general ranking of these mice.
+**Negative means faster, positive means slower.** Separate tables appear only when no comparison connects their mice. The screenshots show one [test recording](tests/data/latency-500hz-8000hz.json). Other recordings can give different results.
 
 ## Saved files
 
-Everything is stored in `%LOCALAPPDATA%\RLA`. Updating RLA keeps it.
+Automatic recordings and library data are stored in `%LOCALAPPDATA%\RLA`. Updates keep this folder. You choose the location for manual saves and CSV exports.
 
 | Path | Contents |
 | --- | --- |
@@ -92,8 +96,9 @@ Everything is stored in `%LOCALAPPDATA%\RLA`. Updating RLA keeps it.
 - RLA compares two mice. It does not measure absolute click-to-photon or USB latency.
 - The result includes everything from the motion to the application timestamp: sensor, firmware, wireless link, USB, and Windows input handling. Differences in how the two mice move also count.
 - **Spread** shows how much the matched points vary. It is not an accuracy figure. Repeat runs and inspect the curves.
-- **Placement.** The hand also rotates a little, so two mice at different spots do not reverse at exactly the same time. Changing how the mice sit can shift a result by up to about 1 ms. RLA measures the angle between the two sensors in each run (**Mouse angle**) and warns when it differs from earlier runs of the same pair. **Library / rankings > Mouse placement** groups runs by the sign of the angle and shows **Balanced**, the mean of both placements. Swap the two mice halfway through a session to get both.
+- **Placement.** The hand also rotates a little, so two mice at different spots do not reverse at exactly the same time. Changing how the mice sit can shift a result by up to about 1 ms. RLA measures the angle between the two sensors in each run (**Mouse angle**) and warns when it differs from earlier runs of the same pair. **Rankings > Mouse placement** groups runs by the sign of the angle and shows **Corrected result**, the mean of both placements. Swap the two mice halfway through a session to get both.
 - Close input-sharing software. In local tests, an active Synergy reduced the observed event rate; closing it restored the rate.
+- **Capture options > Record environment** (off by default) saves the Windows version, power plan, CPU load, timer resolution, each mouse's USB controller, and which known input-affecting programs were running, with each recording. It warns when such a program is running.
 
 ## Build from source
 
@@ -111,6 +116,6 @@ This builds with CMake, Ninja, and vcpkg, runs the regression checks, and writes
 
 ## More
 
-[Technical details](docs/TECHNICAL.md) · [Regression checks](tests/README.md) · [Capture diagnostic tools](tools/RawInputProbe/README.md)
+[Technical details](docs/TECHNICAL.md) · [Source guide](docs/SOURCE.md) · [Regression checks](tests/README.md) · [Capture diagnostic tools](tools/RawInputProbe/README.md)
 
-Screenshots are rendered from a local library with `RLAScreenshots` (built with `-Test`); the diagrams come from `tools/Screenshots/diagrams.py` and `move_gif.py`.
+[Render the screenshots](docs/SOURCE.md#screenshots) with the test recording. The diagrams come from `tools/Screenshots/diagrams.py` and `move_gif.py`.

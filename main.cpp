@@ -1,5 +1,5 @@
 // Relative Latency Analyzer (RLA)
-// Measures relative input latency between two gaming mice using collision detection
+// Measures relative input latency by matching movement recorded from two mice.
 
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -15,6 +15,7 @@
 #include <imgui.h>
 #include <imgui_impl_win32.h>
 #include "src/App.h"
+#include "src/Text.h"
 #include "resource.h"
 #include "src/WindowMessages.h"
 #include "src/ResponsivenessMonitor.h"
@@ -175,9 +176,10 @@ int WINAPI WinMain(
     g_app = std::make_unique<RLA::App>();
 
     if (!g_app->Initialize(hwnd, width, height)) {
-        std::wstring errorMsg = L"Failed to initialize application.\n\nLast error code: " +
-                                std::to_wstring(GetLastError());
-        MessageBoxW(nullptr, errorMsg.c_str(), L"Error", MB_OK | MB_ICONERROR);
+        const auto errorMsg = RLA::Utf8ToWide(g_app->StatusMessage());
+        MessageBoxW(hwnd, errorMsg.c_str(), L"RLA startup error", MB_OK | MB_ICONERROR);
+        g_app.reset();
+        DestroyWindow(hwnd);
         return 1;
     }
 
@@ -225,7 +227,7 @@ int WINAPI WinMain(
 
     // Cleanup
     g_app.reset();
-
+    if (IsWindow(hwnd)) DestroyWindow(hwnd);
     UnregisterClassW(L"RLA_WindowClass", hInstance);
 
     return static_cast<int>(msg.wParam);

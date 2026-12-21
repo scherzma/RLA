@@ -22,9 +22,7 @@ InputEngine::~InputEngine() {
     shouldStop_ = true;
 
     // Post quit message to the input thread's message loop
-    if (inputHwnd_) {
-        PostMessage(inputHwnd_, WM_QUIT, 0, 0);
-    }
+    if (const HWND window = inputHwnd_.load()) PostMessageW(window, WM_QUIT, 0, 0);
 
     // Wait for thread to finish
     if (inputThread_.joinable()) {
@@ -42,15 +40,14 @@ bool InputEngine::Initialize() {
     if (!IsWow64Process(GetCurrentProcess(), &wow64) || wow64) return false;
 #endif
 
-    // Start the input thread - it will create its own window and message loop
+    // A previous registration failure must not leave a joinable thread on retry.
+    threadReady_ = false;
+    shouldStop_ = false;
+    lastError_ = ERROR_SUCCESS;
     inputThread_ = std::thread(&InputEngine::InputThreadFunc, this);
-
-    // Wait for the thread to be ready (window created and raw input registered)
-    while (!threadReady_.load() && !shouldStop_.load()) {
-        Sleep(1);
-    }
-
+    threadReady_.wait(false);
     if (shouldStop_) {
+        inputThread_.join();
         return false;
     }
 
@@ -102,6 +99,11 @@ LRESULT CALLBACK InputEngine::InputWndProc(HWND hwnd, UINT msg, WPARAM wParam, L
 }
 
 void InputEngine::InputThreadFunc() {
+    auto signalReady = [this](bool success) {
+        if (!success) shouldStop_ = true;
+        threadReady_ = true;
+        threadReady_.notify_one();
+    };
     // Set thread priority for time-critical input handling
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
 
@@ -115,8 +117,8 @@ void InputEngine::InputThreadFunc() {
     if (!RegisterClassExW(&wc)) {
         // Class might already be registered, that's okay
         if (GetLastError() != ERROR_CLASS_ALREADY_EXISTS) {
-            shouldStop_ = true;
-            threadReady_ = true;
+            lastError_ = GetLastError();
+            signalReady(false);
             return;
         }
     }
@@ -135,22 +137,22 @@ void InputEngine::InputThreadFunc() {
     );
 
     if (!inputHwnd_) {
-        shouldStop_ = true;
-        threadReady_ = true;
+        lastError_ = GetLastError();
+        signalReady(false);
         return;
     }
 
     // Register for raw input on this window
     if (!RegisterRawInput(inputHwnd_)) {
+        lastError_ = GetLastError();
         DestroyWindow(inputHwnd_);
         inputHwnd_ = nullptr;
-        shouldStop_ = true;
-        threadReady_ = true;
+        signalReady(false);
         return;
     }
 
     // Signal that we're ready
-    threadReady_ = true;
+    signalReady(true);
 
     // Message-driven wake-ups have no timer delay and no stale queue flag loop.
     // WM_INPUT reads the removed report with GetRawInputData, then uses
@@ -194,7 +196,7 @@ bool InputEngine::SetRawCapture(bool enabled) {
     if (rawCapture_.load() == enabled) return true;
     if (!initialized_ || shouldStop_) return false;
     const HWND target=ForegroundTestWindow();
-    if (!RegisterRawInput(target ? target : inputHwnd_, enabled)) {
+    if (!RegisterRawInput(target ? target : inputHwnd_.load(), enabled)) {
         lastError_ = GetLastError();
         ++readErrors_;
         return false;

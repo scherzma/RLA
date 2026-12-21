@@ -12,10 +12,11 @@ namespace RLA {
 template<typename T, size_t Size>
 class RingBuffer {
     static_assert((Size & (Size - 1)) == 0, "Size must be a power of 2");
-    static_assert(Size > 0, "Size must be greater than 0");
+    static_assert(Size > 1, "The ring needs an item slot and an empty slot");
 
 public:
     RingBuffer() : head_(0), tail_(0) {
+        // Touch the capture buffer before the first recording.
         buffer_.fill(T{});
     }
 
@@ -67,7 +68,7 @@ public:
     }
 
     void clear() noexcept {
-        tail_.store(head_.load(std::memory_order_relaxed), std::memory_order_relaxed);
+        tail_.store(head_.load(std::memory_order_acquire), std::memory_order_release);
     }
 
 private:

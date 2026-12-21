@@ -3,6 +3,7 @@
 #include <filesystem>
 #include <limits>
 #include <map>
+#include <span>
 
 namespace RLA {
 // Saved result ids. 0-4 are time-weighted pipeline results; 4 is the current
@@ -36,14 +37,22 @@ struct ResultRow {
 struct DirectRunSummary {
     size_t recordings = 0;
     double fastestMs = 0, latestMs = 0;
-    std::string fastestKey, latestKey;
+    std::string fastestKey, latestKey, latestTime;
+    size_t latestIndex = 0; // Break ties when multiple results were saved in the same second.
+};
+struct RankingFilter {
+    enum Mode { All, Latest, Best } mode = All;
+    int count = 5;
 };
 struct MouseRank {
     std::string setupId;
     int group = 0, place = 0; // Group zero means not yet compared.
     double relativeMs = 0, residualMs = 0;
     size_t recordings = 0;
+    bool reference = false;
+    DirectRunSummary direct; // Single runs against the reference in this group.
     size_t pairs = 0, correctedPairs = 0; // Mouse pairs of this setup; pairs with both placements when corrected.
+    std::vector<size_t> selectedIndices; // Comparison indices counted for this setup in a limited ranking.
 };
 
 // Runs of one setup pair split by mouse placement. Values are second minus
@@ -68,6 +77,7 @@ constexpr double PlacementAngleDeg = 2.0;
 class MouseLibrary {
 public:
     bool autoRank = true;
+    bool recordEnvironment = false; // Capture options > Record environment (off by default).
     const std::vector<SavedMouse>& Mice() const { return mice_; }
     const std::vector<MouseSetup>& Setups() const { return setups_; }
     const std::vector<SavedComparison>& Comparisons() const { return comparisons_; }
@@ -84,7 +94,8 @@ public:
     void ImportIdentity(const RecordingMouse& identity);
     // One result per recording and method. A rerun replaces it instead of adding weight.
     // DataAge requires an arrival-time fit; other methods require a time-weighted fit.
-    bool AddComparison(const RecordingSession& session, const LatencyFit& fit, int method);
+    bool AddComparison(const RecordingSession& session, const LatencyFit& fit, int method,
+                       const OrientationFit* orientation = nullptr);
     void SetEnabled(size_t index, bool enabled);
     // Sets the angle of every result of one recording. Returns the number of results changed.
     size_t SetAngle(const std::string& recordingKey, double angleDeg);
@@ -96,9 +107,9 @@ public:
     void DeleteMouse(const std::string& id);
     void DeleteSetup(const std::string& id);
     void DeleteComparison(const std::string& key, int method);
-    // placementCorrected: a pair with runs in both placements uses the mean of the
-    // two placement medians (PlacementBalance::balancedMs) instead of the median of all runs.
-    std::vector<MouseRank> Ranking(int method, bool placementCorrected = false) const;
+    // Both placement medians determine the correction before applying the run
+    // limit. Best matches opposite placements, Latest keeps the time order.
+    std::vector<MouseRank> Ranking(int method, bool placementCorrected = false, RankingFilter filter = {}) const;
     // Rows of one result kind. Pipeline: every pipeline result (ids 0-4). Data age:
     // the measured result, or for a recording without one, its newest pipeline
     // result plus (T_B - T_A) / 2 with T = 1000 / detected Hz of each setup.
@@ -109,9 +120,9 @@ public:
     std::string Save(const std::filesystem::path& path) const; // Empty string means success.
     static std::string DeviceKey(const std::wstring& path);
     static std::string RecordingKey(const RecordingSession& session);
-    static int DetectRate(const std::vector<MouseEvent>& events, double frequency);
+    static int DetectRate(std::span<const MouseEvent> events, double frequency);
 private:
-    std::vector<SavedComparison> Selected(int method) const; // Enabled runs for rankings.
+    std::vector<ResultRow> Selected(int method) const; // Enabled runs for rankings.
     std::vector<SavedMouse> mice_;
     std::vector<MouseSetup> setups_;
     std::map<std::string, std::string> bindings_;
