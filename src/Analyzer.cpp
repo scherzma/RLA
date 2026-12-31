@@ -102,6 +102,68 @@ std::vector<MovementBin> Analyzer::BinArrival(const std::vector<MouseEvent>& eve
     return bins;
 }
 
+namespace {
+// Cubic B-spline of unit area, supported on [-2, 2]. The same symmetric
+// kernel is used for both mice. Its integral gives the weight of an entire
+// report interval without assigning it to one side of a bin boundary.
+double MotionWeight(double u) {
+    const double x = std::abs(u);
+    if (x >= 2) return 0;
+    if (x < 1) return 2.0/3 - x*x*(1 - x/2);
+    const double t = 2 - x;
+    return t*t*t/6;
+}
+
+double MotionIntegral(double u) {
+    const double x = std::abs(u);
+    const double t = (std::max)(0.0, 2 - x);
+    const double tail = x < 1 ? 0.5 - x*(2.0/3 - x*x*(1.0/3 - x/8)) : t*t*t*t/24;
+    return u < 0 ? tail : 1 - tail;
+}
+}
+
+std::vector<MovementBin> Analyzer::SmoothMotion(const std::vector<MouseEvent>& events,
+        double frequency, double stepMs, LatencyBinning mode) {
+    if (events.empty() || events.front().timestamp < 0 || !std::isfinite(frequency) || frequency <= 0 ||
+        !std::isfinite(stepMs) || stepMs < 0.1) return {};
+    for (size_t i = 1; i < events.size(); ++i)
+        if (events[i].timestamp < events[i - 1].timestamp) return {};
+    const double maxInterval = mode == LatencyBinning::TimeWeighted ?
+        (std::min)(50.0, 3 * MedianInterval(events, frequency)) : 0;
+    constexpr double width = MotionRadiusMs / 2;
+    std::vector<MovementBin> curve;
+    curve.reserve(events.size());
+    // Keep only the support around reports. Even an hours-long idle period
+    // needs just the two shoulders, never a dense array of empty samples.
+    double previous = 0;
+    for (const auto& event : events) {
+        const double end = (event.timestamp - events.front().timestamp) * 1000.0 / frequency;
+        if (!std::isfinite(end) || end / stepMs >= 4503599627370496.0) return {};
+        const double duration = end - previous;
+        // For effectively simultaneous events use the impulse limit instead
+        // of subtracting nearly equal integral values.
+        const bool integrate = duration > 1e-7 && duration <= maxInterval;
+        const double begin = integrate ? previous : end;
+        const auto first = static_cast<int64_t>(std::floor((begin - MotionRadiusMs) / stepMs));
+        const auto last = static_cast<int64_t>(std::ceil((end + MotionRadiusMs) / stepMs));
+        // Consecutive supports overlap in a contiguous suffix. Their left
+        // and right bounds are monotone, including duplicates and gaps.
+        const auto next = curve.empty() ? first : (std::max)(first, curve.back().index + 1);
+        for (auto k = next; k <= last; ++k) curve.push_back({k});
+        auto point = curve.end() - (last - first + 1);
+        for (auto k = first; k <= last; ++k, ++point) {
+            const double t = k * stepMs;
+            const double weight = integrate ?
+                (MotionIntegral((t - begin) / width) - MotionIntegral((t - end) / width)) / duration :
+                MotionWeight((t - end) / width) / width;
+            point->x += weight * event.deltaX;
+            point->y += weight * event.deltaY;
+        }
+        previous = end;
+    }
+    return curve;
+}
+
 OrientationFit Analyzer::FitOrientation(const RecordingSession& session) {
     OrientationFit result;
     result.message = "Not enough movement of both mice to measure their angle.";
@@ -114,9 +176,10 @@ OrientationFit Analyzer::FitOrientation(const RecordingSession& session) {
     if (binMs > 50.0) return result;
     const double windowMs = (std::max)(8.0, 4 * binMs);
     struct Delta { double x = 0, y = 0; };
+    const auto origin = (std::min)(session.eventsA.front().timestamp, session.eventsB.front().timestamp);
     auto windows = [&](const std::vector<MouseEvent>& events) {
         std::map<int64_t, Delta> out;
-        for (const auto& bin : BinMovement(events, session.startTimestamp, session.qpcFrequency, binMs, true)) {
+        for (const auto& bin : BinMovement(events, origin, session.qpcFrequency, binMs, true)) {
             auto& d = out[static_cast<int64_t>(std::floor(bin.index * binMs / windowMs))];
             d.x += bin.x; d.y += bin.y;
         }
@@ -167,9 +230,10 @@ ScaleFit Analyzer::FitScaleB(const RecordingSession& session) {
     // Sparse common bins keep memory proportional to movement, not idle time.
     struct Delta { double x = 0, y = 0; };
     using Bins = std::map<int64_t, Delta>;
+    const auto origin = (std::min)(session.eventsA.front().timestamp, session.eventsB.front().timestamp);
     auto binEvents = [&](const std::vector<MouseEvent>& events) {
         Bins bins;
-        for (const auto& bin : BinMovement(events, session.startTimestamp, session.qpcFrequency, result.binMs, true)) {
+        for (const auto& bin : BinMovement(events, origin, session.qpcFrequency, result.binMs, true)) {
             bins[bin.index] = {bin.x, bin.y};
         }
         return bins;

@@ -32,7 +32,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\build.ps1 -VcpkgRoot ..\vc
 
 The script finds the compiler, CMake, and Ninja, then uses your vcpkg checkout. It builds Release/x64 with the static C++ runtime. The first build downloads and compiles dependencies. Internet access is required. It does not install tools or change system environment variables.
 
-`-Test` runs the regression suite and two independent Raw Input probe checks. The native renderer test needs a working Direct3D device. `-Package` creates `out/cmake-release/RLA-1.4.0-windows-x64.zip`. Omit either switch if it is not needed. Do not run tests while taking a measurement.
+`-Test` runs the regression suite and two independent Raw Input probe checks. The native renderer test needs a working Direct3D device. `-Package` creates `out/cmake-release/RLA-1.4.1-windows-x64.zip`. Omit either switch if it is not needed. Do not run tests while taking a measurement.
 
 You can also set `VCPKG_ROOT` for the current shell. Dependencies and their registry baseline are declared in `vcpkg.json` and `vcpkg-configuration.json`. CMake uses the [official vcpkg toolchain integration](https://learn.microsoft.com/en-us/vcpkg/users/buildsystems/cmake-integration).
 

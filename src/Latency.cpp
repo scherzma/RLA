@@ -17,54 +17,43 @@ double Interval(const std::vector<MouseEvent>& events, double frequency) {
 }
 struct Minimum { size_t index; double time, quality; };
 struct Curve {
-    std::vector<double> x, y, magnitude, smooth;
+    std::vector<double> x, y, smooth;
     std::vector<size_t> invalid;
     std::vector<Minimum> minima;
     size_t smoothingRadius = 0;
+    double originMs = 0;
     bool Covers(size_t first, size_t last) const {
         // Include every report used by the centered smoothing window. A gap
         // just outside the fit must not leak artificial zeros into its edge.
-        return first >= smoothingRadius && first <= last && last + smoothingRadius < magnitude.size() &&
+        return first >= smoothingRadius && first <= last && last + smoothingRadius < smooth.size() &&
             invalid[last + smoothingRadius + 1] == invalid[first - smoothingRadius];
     }
 };
 Curve MakeCurve(const RecordingSession& session, const std::vector<MouseEvent>& events, size_t size, double step,
-    LatencyBinning binning, double interval) {
+    LatencyBinning binning, double interval, double amplitudeMs) {
     Curve c;
-    c.x.resize(size); c.y.resize(size); c.magnitude.resize(size); c.smooth.resize(size);
+    const auto origin = events.front().timestamp;
+    c.originMs = (origin - session.startTimestamp) * 1000.0 / session.qpcFrequency;
+    c.x.resize(size); c.y.resize(size); c.smooth.resize(size);
     std::vector<bool> covered(size);
-    // The bin rule is the only difference between the two results. Smoothing,
-    // gap handling, features, and acceptance checks below are shared.
-    const auto bins = binning == LatencyBinning::Arrival ?
-        Analyzer::BinArrival(events, session.startTimestamp, session.qpcFrequency, step) :
-        Analyzer::BinMovement(events, session.startTimestamp, session.qpcFrequency, step, true);
-    for (const auto& bin : bins) {
+    // Keep the amplitude checks in counts per common nominal interval.
+    for (const auto& bin : Analyzer::SmoothMotion(events, session.qpcFrequency, step, binning)) {
         if (bin.index < 0 || static_cast<size_t>(bin.index) >= size) continue;
-        c.x[bin.index] = bin.x; c.y[bin.index] = bin.y;
-        c.magnitude[bin.index] = std::hypot(bin.x, bin.y);
+        c.x[bin.index] = bin.x * amplitudeMs; c.y[bin.index] = bin.y * amplitudeMs;
+        c.smooth[bin.index] = std::hypot(c.x[bin.index], c.y[bin.index]);
     }
     const double gap = (std::max)(3.0, 6 * interval);
     for (size_t i = 1; i < events.size(); ++i) {
-        const double begin = (events[i - 1].timestamp - session.startTimestamp) * 1000.0 / session.qpcFrequency;
-        const double end = (events[i].timestamp - session.startTimestamp) * 1000.0 / session.qpcFrequency;
+        const double begin = (events[i - 1].timestamp - origin) * 1000.0 / session.qpcFrequency;
+        const double end = (events[i].timestamp - origin) * 1000.0 / session.qpcFrequency;
         if (end - begin > gap) continue;
         for (size_t j = static_cast<size_t>(begin / step); j <= static_cast<size_t>(end / step) && j < size; ++j)
             covered[j] = true;
     }
     c.invalid.resize(size + 1);
-    std::vector<double> prefix(size + 1);
-    for (size_t i = 0; i < size; ++i) {
-        prefix[i + 1] = prefix[i] + c.magnitude[i];
+    for (size_t i = 0; i < size; ++i)
         c.invalid[i + 1] = c.invalid[i] + !covered[i];
-    }
-    // Use the same centered time window for both mice. A few report intervals
-    // alone measure arrival jitter rather than the shape of a movement cycle.
-    const size_t smoothRadius = (std::max)(size_t(1), static_cast<size_t>(std::round(3.0 / step)));
-    c.smoothingRadius=smoothRadius;
-    for (size_t i = 0; i < size; ++i) {
-        const size_t lo = i > smoothRadius ? i - smoothRadius : 0, hi = (std::min)(size - 1, i + smoothRadius);
-        c.smooth[i] = (prefix[hi + 1] - prefix[lo]) / (hi - lo + 1);
-    }
+    c.smoothingRadius = static_cast<size_t>(std::ceil(Analyzer::MotionRadiusMs / step));
     const int radius = static_cast<int>(std::ceil(10.0 / step));
     for (size_t i = radius; i + radius < size; ++i) {
         if (c.smooth[i] > c.smooth[i - 1] || c.smooth[i] >= c.smooth[i + 1] || !c.Covers(i - radius, i + radius)) continue;
@@ -88,7 +77,7 @@ Curve MakeCurve(const RecordingSession& session, const std::vector<MouseEvent>& 
         const bool precise = a > 0 && std::abs(offset) <= 0.4 && quality >= 0.90 && std::sqrt(error / n) <= 0.16;
         // A trough can locate the surrounding slopes even when its bottom is
         // too noisy or broad to give a reliable minimum timestamp.
-        Minimum point{i, (i + 0.5 + (precise ? offset * radius : 0)) * step, precise ? quality : 0};
+        Minimum point{i, (i + (precise ? offset * radius : 0)) * step, precise ? quality : 0};
         if (!c.minima.empty() && point.time - c.minima.back().time < 12) {
             if (point.quality > c.minima.back().quality || (point.quality == c.minima.back().quality && c.smooth[i] < c.smooth[c.minima.back().index])) c.minima.back() = point;
         } else c.minima.push_back(point);
@@ -106,7 +95,7 @@ double MatchQuality(const Curve& a, const Minimum& ma, const Curve& b, const Min
         const size_t ia=ma.index+j, ib=mb.index+j;
         const double va=a.smooth[ia], vb=b.smooth[ib];
         sa+=va; sb+=vb; aa+=va*va; bb+=vb*vb; ab+=va*vb;
-        const double norm=a.magnitude[ia]*b.magnitude[ib];
+        const double norm=va*vb;
         if (norm > 1) { ++active; if (a.x[ia]*b.x[ib]+a.y[ia]*b.y[ib] > norm*0.8) ++same; }
     }
     if (active < n/3 || same < active*0.8 || aa<=sa*sa/n || bb<=sb*sb/n) return 0;
@@ -137,7 +126,7 @@ Crossing PeakBetween(const Curve& c, size_t minimum, double step) {
     const double error=(std::max)(0.0,yy-a*x2y-b*xy-constant*y);
     const double variance=yy-y*y/n;
     if (std::abs(offset)>0.5 || variance<=0 || 1-error/variance<0.75 || std::sqrt(error/n)>0.04) return {};
-    return {true,(peak+0.5+offset*radius)*step,0};
+    return {true,(peak+offset*radius)*step,0};
 }
 Crossing HalfHeight(const Curve& c, size_t minimum, bool rising, double step) {
     if ((!rising && minimum==0) || (rising && minimum+1==c.minima.size())) return {};
@@ -163,7 +152,7 @@ Crossing HalfHeight(const Curve& c, size_t minimum, bool rising, double step) {
     if (std::abs(slope)<0.004 || (rising ? slope<=0 : slope>=0)) return {};
     const double offset=-intercept/slope;
     if (std::abs(offset)>2*step || std::sqrt((std::max)(0.0,yy-slope*xy-intercept*sum)/(2*r+1))>0.04) return {};
-    return {true,(cross+0.5)*step+offset,slope};
+    return {true,cross*step+offset,slope};
 }
 }
 
@@ -184,41 +173,63 @@ LatencyFit Analyzer::FitLatency(const RecordingSession& session, int featureMode
     const double intervalB = Interval(session.eventsB, session.qpcFrequency);
     const double interval = (std::max)(intervalA, intervalB);
     if (interval<=0 || interval>2) { fit.message="Report spacing is too large for this latency fit."; return fit; }
-    fit.binMs=(std::max)(0.25,std::round(interval/0.125)*0.125);
-    const double count=std::ceil((session.endTimestamp-session.startTimestamp)*1000.0/session.qpcFrequency/fit.binMs)+1;
-    if (!std::isfinite(count) || count>2000000) { fit.message="Recording is too long for latency fitting. Use a shorter recording."; return fit; }
-    const auto a=MakeCurve(session,session.eventsA,static_cast<size_t>(count),fit.binMs,binning,intervalA);
-    const auto b=MakeCurve(session,session.eventsB,static_cast<size_t>(count),fit.binMs,binning,intervalB);
+    const double amplitudeMs = (std::max)(0.25, std::round(interval / 0.125) * 0.125);
+    // Ignore leading and trailing idle time when sizing the grids. Coarsen
+    // only for very long traces, keeping the previous memory and duration limits.
+    const auto span = [&](const std::vector<MouseEvent>& events) {
+        return (events.back().timestamp - events.front().timestamp) * 1000.0 / session.qpcFrequency;
+    };
+    const double duration = (std::max)(span(session.eventsA), span(session.eventsB));
+    fit.binMs = 0.25;
+    constexpr size_t maxSamples = 2000000;
+    while (duration > (maxSamples - 1) * fit.binMs && fit.binMs < 2) fit.binMs *= 2;
+    const double count = std::ceil(duration / fit.binMs) + 1;
+    if (!std::isfinite(count) || count > maxSamples) {
+        fit.message = "Recording is too long for latency fitting. Use a shorter recording.";
+        return fit;
+    }
+    const auto size = static_cast<size_t>(count);
+    const auto a = MakeCurve(session, session.eventsA, size, fit.binMs, binning, intervalA, amplitudeMs);
+    const auto b = MakeCurve(session, session.eventsB, size, fit.binMs, binning, intervalB, amplitudeMs);
+    // Each curve follows its own report timestamps. Only match features
+    // after restoring their position on the common recording clock.
+    const double offset = (session.eventsB.front().timestamp - session.eventsA.front().timestamp) *
+                          1000.0 / session.qpcFrequency;
     std::vector<size_t> cycles;
+    const auto sampleIndex = [&](double time) { return static_cast<size_t>(std::round(time / fit.binMs)); };
     for (size_t i=0;i<a.minima.size();++i) {
         const auto& ma=a.minima[i];
-        const auto it=std::lower_bound(b.minima.begin(),b.minima.end(),ma.time,[](const Minimum& m,double t){return m.time<t;});
+        const double target = ma.time - offset;
+        const auto it=std::lower_bound(b.minima.begin(),b.minima.end(),target,[](const Minimum& m,double t){return m.time<t;});
         size_t j=it-b.minima.begin();
-        if (j && (j==b.minima.size() || ma.time-b.minima[j-1].time<b.minima[j].time-ma.time)) --j;
-        if (j==b.minima.size() || std::abs(b.minima[j].time-ma.time)>10) continue;
+        if (j && (j==b.minima.size() || target-b.minima[j-1].time<b.minima[j].time-target)) --j;
+        if (j==b.minima.size() || std::abs(b.minima[j].time-target)>10) continue;
         const auto& mb=b.minima[j];
-        if ((i && std::abs(a.minima[i-1].time-mb.time)<std::abs(ma.time-mb.time)) ||
-            (i+1<a.minima.size() && std::abs(a.minima[i+1].time-mb.time)<std::abs(ma.time-mb.time))) continue;
+        const double back = mb.time + offset;
+        if ((i && std::abs(a.minima[i-1].time-back)<std::abs(ma.time-back)) ||
+            (i+1<a.minima.size() && std::abs(a.minima[i+1].time-back)<std::abs(ma.time-back))) continue;
         ++fit.candidatePairs;
         const double quality=MatchQuality(a,ma,b,mb,fit.binMs);
         if (quality<0.95) continue;
         auto add=[&](double ta,double tb,LatencyFeature feature) {
-            if (std::abs(tb-ta)>10) return;
-            fit.matches.push_back({ta,tb,tb-ta,quality,feature}); cycles.push_back(i);
+            const double difference = (tb - ta) + offset;
+            if (std::abs(difference) > 10) return;
+            fit.matches.push_back({ta + a.originMs, tb + b.originMs, difference, quality, feature});
+            cycles.push_back(i);
         };
         if ((featureMode==0 || featureMode==2 || featureMode==4) && ma.quality>0 && mb.quality>0)
             add(ma.time,mb.time,LatencyFeature::Minimum);
         if (featureMode==3 || featureMode==4) {
             const auto pa=PeakBetween(a,i,fit.binMs), pb=PeakBetween(b,j,fit.binMs);
-            if (pa.valid && pb.valid && MatchQuality(a,{static_cast<size_t>(pa.time/fit.binMs),pa.time,0},
-                    b,{static_cast<size_t>(pb.time/fit.binMs),pb.time,0},fit.binMs)>=0.85)
+            if (pa.valid && pb.valid && MatchQuality(a,{sampleIndex(pa.time),pa.time,0},
+                    b,{sampleIndex(pb.time),pb.time,0},fit.binMs)>=0.85)
                 add(pa.time,pb.time,LatencyFeature::Maximum);
         }
         if (featureMode==1 || featureMode==2 || featureMode==4) for (bool rising:{false,true}) {
             const auto ca=HalfHeight(a,i,rising,fit.binMs), cb=HalfHeight(b,j,rising,fit.binMs);
             if (ca.valid && cb.valid && ca.slope/cb.slope>0.67 && ca.slope/cb.slope<1.5 &&
-                MatchQuality(a, {static_cast<size_t>(ca.time/fit.binMs),ca.time,0},
-                    b, {static_cast<size_t>(cb.time/fit.binMs),cb.time,0}, fit.binMs)>=0.98)
+                MatchQuality(a, {sampleIndex(ca.time),ca.time,0},
+                    b, {sampleIndex(cb.time),cb.time,0}, fit.binMs)>=0.98)
                 add(ca.time,cb.time,rising?LatencyFeature::Rising:LatencyFeature::Falling);
         }
     }

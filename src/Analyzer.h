@@ -75,7 +75,7 @@ public:
     static ScaleFit FitScaleB(const RecordingSession& session);
     static OrientationFit FitOrientation(const RecordingSession& session);
     // Positive B-A means B appears later. Modes: 0 minima, 1 slopes, 2 both (legacy), 3 maxima, 4 all.
-    // Binning changes only how report counts enter the time bins.
+    // The timing model changes only how each report contributes to the curve.
     static LatencyFit FitLatency(const RecordingSession& session, int featureMode = 4,
         LatencyBinning binning = LatencyBinning::TimeWeighted);
     // Sparse bins preserve signed counts. Weighted bins estimate uniform motion
@@ -86,6 +86,11 @@ public:
     // grid, by splitting it linearly between the two nearest bin centers.
     static std::vector<MovementBin> BinArrival(const std::vector<MouseEvent>& events,
         int64_t startTimestamp, double frequency, double binMs);
+    // Centered velocity in counts/ms. Index zero is the first report of this
+    // mouse. The caller adds that report's actual time on the shared clock.
+    static constexpr double MotionRadiusMs = 8.0;
+    static std::vector<MovementBin> SmoothMotion(const std::vector<MouseEvent>& events,
+        double frequency, double stepMs, LatencyBinning mode);
     static EventTiming BuildEventTiming(const std::vector<MouseEvent>& events,
         int64_t startTimestamp, double frequency, double endMs, double windowMs, double longGapMs = 20.0);
     // Events must be sorted by timestamp. Counts movement reports in (beginMs,endMs].

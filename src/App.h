@@ -136,7 +136,7 @@ private:
     int libraryPage_ = 0; // 0: device setup, 1: rankings
     bool showAllLatencyMarkers_ = false;
     bool highlightLatencyMatch_ = false;
-    bool fitMovementView_ = false;
+    bool fitMovementView_ = false, fitMovementHeight_ = false;
     HANDLE libraryLock_ = nullptr;
 
     // State
@@ -153,10 +153,10 @@ private:
     // Recording data
     RecordingSession currentSession_;
     AnalysisResult analysisResult_;
-    // Both fits use the same recording. Only the bin rule differs.
+    // Both fits use the same recording. Only the report timing model differs.
     struct LatencyResults { LatencyFit pipeline, dataAge; OrientationFit orientation; };
-    LatencyFit latencyFit_;  // Pipeline: time-weighted bins.
-    LatencyFit dataAgeFit_;  // Data age: arrival-time bins.
+    LatencyFit latencyFit_;  // Pipeline: time-weighted motion.
+    LatencyFit dataAgeFit_;  // Data age: arrival-time motion.
     OrientationFit orientationFit_; // Mouse angle of the same recording.
     std::string orientationKey_;    // Recording key of orientationFit_.
     std::vector<std::string> angleQueue_; // Saved recordings still to measure.
@@ -180,8 +180,13 @@ private:
     std::vector<double> liveTimesB_;
     std::vector<double> liveVelocitiesB_;
 
-    // Smoothing options
-    bool enableSmoothing_ = true;
+    enum class MovementView { Smooth, Bins, Reports };
+    MovementView movementView_ = MovementView::Smooth;
+    void SetMovementView(MovementView view);
+    const char* MovementUnits() const;
+
+    // Optional averaging of manual bins or individual reports.
+    bool enableSmoothing_ = false;
     int smoothingMode_ = 0;  // 0 = by samples, 1 = by time
     int smoothingSamples_ = 3;  // Number of samples for moving average
     float smoothingTimeMs_ = 1.0f;  // Time window in ms
@@ -208,7 +213,6 @@ private:
     double lastTimingUpdate_ = -1.0;
 
     // Time binning options (aggregates events into time windows)
-    bool enableTimeBinning_ = true;
     float timeBinMs_ = 2.0f;  // Bin size in milliseconds
     bool timeWeightedBins_ = true;
 
@@ -220,7 +224,8 @@ private:
     struct MovementKey {
         uint64_t revision;
         size_t events;
-        bool xy, binning, weighted, fillGaps, smoothing;
+        MovementView view;
+        bool xy, weighted, fillGaps, smoothing;
         float binMs, gapMs, gapStep, smoothMs, scale;
         int smoothMode, samples;
         bool operator==(const MovementKey&) const = default;

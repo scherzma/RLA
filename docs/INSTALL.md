@@ -3,7 +3,7 @@
 RLA is a Windows x64 desktop app. Use Windows 10 or 11 with DirectX 11 graphics support.
 
 1. Open [GitHub Releases](https://github.com/scherzma/RLA/releases/latest).
-2. Download **RLA-1.4.0-windows-x64.zip** under **Assets**. The automatic source-code archives are not the app.
+2. Download **RLA-1.4.1-windows-x64.zip** under **Assets**. The automatic source-code archives are not the app.
 3. Extract the ZIP into a folder where you have write access.
 4. Open **RLA.exe**. No Visual Studio, Python, vcpkg, or separate C++ runtime installation is needed for the portable release.
 
@@ -21,9 +21,13 @@ Select **Review / save result** to check the mouse labels in **Rankings**. Selec
 
 Use one RLA instance at a time. Close input-sharing software when comparing mice. In local tests, active Synergy reduced the combined observed event rate; closing it restored the rate.
 
+The default **Display > Smooth comparison** shows counts per millisecond. Select **Time bins** for fixed windows or **Raw reports** to see individual events.
+
 ## Update or remove
 
 Close RLA before replacing its executable. Extract a new release into a new folder or replace the old app files. Your recordings and library are stored separately in `%LOCALAPPDATA%\RLA`.
+
+Updating leaves saved results in place. To apply the new analysis to an earlier recording, open it and select **Analyze latency**. Re-analyzing a saved run can update its ranking.
 
 To remove the app, delete its extracted folder. To remove saved data too, back up anything you need and then delete `%LOCALAPPDATA%\RLA`. **Autosaves > Clear autosaves** removes only automatic recordings. Library Delete buttons remove selected entries and their related results, but keep recording files.
 

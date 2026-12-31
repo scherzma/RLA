@@ -79,7 +79,7 @@ void App::RenderLatencyControls() {
     }
     ImGui::EndDisabled();
     if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
-        ImGui::SetTooltip("Compare matching movement and adjust the displayed curve heights.");
+        ImGui::SetTooltip("Compare matching movement. Raw reports keep their own scale.");
     if (latencyTask_.valid() || missing) {
         const char* message = missing ? "Record both mice to compare latency." : "Analyzing movement...";
         Ui::ContinueRow(ImGui::CalcTextSize(message).x);
@@ -197,17 +197,16 @@ void App::RenderMatchControls() {
 }
 
 void App::ApplyAutoScaleB() {
+    // A counts/ms scale is not a counts/report scale at different polling rates.
+    // Leave the user's raw view and any manual multiplier alone during analysis.
+    if (movementView_ == MovementView::Reports) return;
     const auto fit = Analyzer::FitScaleB(currentSession_);
     autoScaleMessage_ = fit.message;
     if (!fit.valid) return;
     yScaleB_ = static_cast<float>(fit.scale);
     enableYScaleB_ = true;
-    // Equal time bins make count amplitudes comparable at different event rates.
-    enableTimeBinning_ = true;
-    timeWeightedBins_ = true;
-    timeBinMs_ = static_cast<float>(fit.binMs);
-    autoScaleMessage_ = std::format("Auto: x{:.3f}. Used {} of {} sections ({:.0f} ms each). Weighted bins: {:.0f} ms.",
-        fit.scale, fit.matchedWindows, fit.testedWindows, fit.windowMs, fit.binMs);
+    autoScaleMessage_ = std::format("Auto: x{:.3f}. Used {} of {} sections ({:.0f} ms each).",
+        fit.scale, fit.matchedWindows, fit.testedWindows, fit.windowMs);
 }
 
 void App::RenderScaleControls() {
@@ -224,6 +223,7 @@ void App::RenderScaleControls() {
             autoScaleMessage_.clear();
         }
     }
+    if (movementView_ == MovementView::Reports) return;
     Ui::NextButton("Auto Scale B");
     ImGui::BeginDisabled(state_ == AppState::Recording || currentSession_.eventsA.empty() || currentSession_.eventsB.empty());
     if (ImGui::Button("Auto Scale B")) ApplyAutoScaleB();
@@ -231,7 +231,7 @@ void App::RenderScaleControls() {
     if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
         ImGui::SetTooltip("Stop recording, then fit B's movement magnitude to A. Direction and shape select matching sections.\n"
             "Rejects idle, conflicting and weak matches. Needs at least three matching sections.\n"
-            "Enables time-weighted bins (2 ms or longer for slower mice). Original counts and timestamps stay unchanged.");
+            "Only the height of B changes. Timing and saved counts stay unchanged.");
     }
     if (!autoScaleMessage_.empty()) ImGui::TextWrapped("%s", autoScaleMessage_.c_str());
 }
@@ -385,25 +385,52 @@ void App::RenderTimingPanel() {
     }
 }
 
+void App::SetMovementView(MovementView view) {
+    const bool resetScale = movementView_ == MovementView::Reports || view == MovementView::Reports;
+    movementView_ = view;
+    enableSmoothing_ = false;
+    enableGapInterpolation_ = view != MovementView::Reports;
+    if (resetScale) {
+        enableYScaleB_ = false;
+        yScaleB_ = 1.0f;
+        autoScaleMessage_.clear();
+        if (view != MovementView::Reports && MatchFit().valid) ApplyAutoScaleB();
+    }
+    fitMovementHeight_ = true;
+}
+
+const char* App::MovementUnits() const {
+    switch (movementView_) {
+    case MovementView::Smooth: return "Counts / ms";
+    case MovementView::Bins: return "Counts / bin";
+    default: return "Counts / event";
+    }
+}
+
 void App::RenderDisplayControls() {
     RenderScaleControls();
-    ImGui::Checkbox("Smoothing", &enableSmoothing_);
-    if (enableSmoothing_) {
-        ImGui::SameLine();
-        ImGui::SetNextItemWidth(100.0f * UiScale());
-        const char* modes[] = { "Samples", "Time (ms)" };
-        ImGui::Combo("##SmoothMode", &smoothingMode_, modes, 2);
-        Ui::ContinueRow(80.0f * UiScale());
-        ImGui::SetNextItemWidth(80.0f * UiScale());
-        if (smoothingMode_ == 0) {
-            ImGui::SliderInt("##SmoothSamples", &smoothingSamples_, 2, 50, "%d pts", ImGuiSliderFlags_AlwaysClamp);
-        } else {
-            ImGui::SliderFloat("##SmoothTime", &smoothingTimeMs_, 0.1f, 10.0f, "%.1f ms", ImGuiSliderFlags_AlwaysClamp);
+    if (movementView_ == MovementView::Smooth) {
+        ImGui::TextWrapped("Centered motion in counts/ms, using %s timing. Select Raw reports to see individual events.",
+            MatchFit().valid && MatchFit().binning == LatencyBinning::TimeWeighted ? "Pipeline" : "Data age");
+    } else {
+        ImGui::Checkbox("Smoothing", &enableSmoothing_);
+        if (enableSmoothing_) {
+            ImGui::SameLine();
+            ImGui::SetNextItemWidth(100.0f * UiScale());
+            const char* modes[] = { "Samples", "Time (ms)" };
+            ImGui::Combo("##SmoothMode", &smoothingMode_, modes, 2);
+            Ui::ContinueRow(80.0f * UiScale());
+            ImGui::SetNextItemWidth(80.0f * UiScale());
+            if (smoothingMode_ == 0) {
+                ImGui::SliderInt("##SmoothSamples", &smoothingSamples_, 2, 50, "%d pts", ImGuiSliderFlags_AlwaysClamp);
+            } else {
+                ImGui::SliderFloat("##SmoothTime", &smoothingTimeMs_, 0.1f, 10.0f, "%.1f ms", ImGuiSliderFlags_AlwaysClamp);
+            }
         }
     }
 
-    ImGui::Checkbox("Time Binning", &enableTimeBinning_);
-    if (enableTimeBinning_) {
+    if (movementView_ == MovementView::Bins) {
+        ImGui::TextUnformatted("Bin width");
         ImGui::SameLine();
         ImGui::SetNextItemWidth(100.0f * UiScale());
         ImGui::SliderFloat("##BinSize", &timeBinMs_, 0.1f, 50.0f, "%.1f ms", ImGuiSliderFlags_Logarithmic | ImGuiSliderFlags_AlwaysClamp);
@@ -418,8 +445,8 @@ void App::RenderDisplayControls() {
         }
     }
 
-    ImGui::Checkbox("Fill Gaps", &enableGapInterpolation_);
-    if (enableGapInterpolation_) {
+    if (movementView_ != MovementView::Smooth) ImGui::Checkbox("Fill Gaps", &enableGapInterpolation_);
+    if (movementView_ != MovementView::Smooth && enableGapInterpolation_) {
         ImGui::SameLine();
         ImGui::SetNextItemWidth(100.0f * UiScale());
         ImGui::SliderFloat("##GapThreshold", &gapThresholdMs_, 1.0f, 20.0f, "%.1f ms", ImGuiSliderFlags_AlwaysClamp);
@@ -443,7 +470,7 @@ void App::RenderPlotPanel() {
     if (plotMode_ == 0) RenderLatencyControls();
     ImGui::Separator();
     ImGui::SetNextItemWidth(Ui::Em(11.5f));
-    const char* plotModes[] = { "Movement magnitude", "Raw X/Y Deltas", "Event timing / Hz" };
+    const char* plotModes[] = { "Movement magnitude", "X/Y movement", "Event timing / Hz" };
     if (ImGui::Combo("##PlotMode", &plotMode_, plotModes, 3) && plotMode_ != 2)
         fitMovementView_ = true;
     if (plotMode_ == 2) {
@@ -451,24 +478,22 @@ void App::RenderPlotPanel() {
         return;
     }
 
-    const char* mode = enableSmoothing_ ? "Smoothed" : enableTimeBinning_ ? "Time bins" : "Raw reports";
+    const char* mode = movementView_ == MovementView::Smooth ? "Smooth" :
+        movementView_ == MovementView::Bins ? "Time bins" : enableSmoothing_ ? "Averaged reports" : "Raw reports";
     const auto display = std::format("Display: {}###Display", mode);
     Ui::NextButton(display.c_str());
     if (ImGui::Button(display.c_str())) ImGui::OpenPopup("Display settings");
     const auto width = (std::min)(Ui::Em(31), ImGui::GetIO().DisplaySize.x * 0.94f);
     ImGui::SetNextWindowSize(ImVec2(width, 0));
     if (ImGui::BeginPopup("Display settings")) {
-        if (ImGui::Button("Smooth comparison")) {
-            enableTimeBinning_=true; timeWeightedBins_=true; timeBinMs_=2.0f;
-            enableSmoothing_=true; smoothingMode_=0; smoothingSamples_=3;
-            enableGapInterpolation_=true;
-            autoScaleMessage_.clear();
-        }
-        Ui::NextButton("Raw reports");
-        if (ImGui::Button("Raw reports")) {
-            enableTimeBinning_=false; enableSmoothing_=false; enableGapInterpolation_=false;
-            autoScaleMessage_.clear();
-        }
+        auto preset = [&](const char* label, MovementView view) {
+            if (ImGui::RadioButton(label, movementView_ == view)) SetMovementView(view);
+        };
+        preset("Smooth comparison", MovementView::Smooth);
+        Ui::ContinueRow(Ui::Em(6));
+        preset("Time bins", MovementView::Bins);
+        Ui::ContinueRow(Ui::Em(7));
+        preset("Raw reports", MovementView::Reports);
         ImGui::SeparatorText("Display settings");
         RenderDisplayControls();
         ImGui::TextWrapped("These settings change the graph only. The saved events and latency results stay the same.");
@@ -492,11 +517,13 @@ void App::RenderPlotPanel() {
     auto plotSize = []() { return ImVec2(-1, (std::max)(Ui::Em(9), ImGui::GetContentRegionAvail().y)); };
     const auto flags = ImGui::GetContentRegionAvail().y < Ui::Em(14) ? ImPlotFlags_NoTitle : ImPlotFlags_None;
     if (fitMovementView_) ImPlot::SetNextAxesToFit();
+    else if (fitMovementHeight_) ImPlot::SetNextAxisToFit(ImAxis_Y1);
+    fitMovementHeight_ = false;
     if (plotMode_ == 0) {
         // Velocity plot
         if (ImPlot::BeginPlot("Movement magnitude vs Time", plotSize(), flags)) {
             fitMovementView_=false;
-            ImPlot::SetupAxes("Time (ms)", enableTimeBinning_ ? "Counts / bin" : "Counts / event");
+            ImPlot::SetupAxes("Time (ms)", MovementUnits());
 
             double maxTime = 100.0;
             if (state_ == AppState::Recording) {
@@ -566,10 +593,9 @@ void App::RenderPlotPanel() {
         }
     }
     else {
-        // Raw X/Y plot
-        if (ImPlot::BeginPlot("Raw X/Y Deltas vs Time", plotSize(), flags)) {
+        if (ImPlot::BeginPlot("X/Y movement vs Time", plotSize(), flags)) {
             fitMovementView_ = false;
-            ImPlot::SetupAxes("Time (ms)", "Delta (counts)");
+            ImPlot::SetupAxes("Time (ms)", MovementUnits());
 
             double maxTime = 100.0;
             if (state_ == AppState::Recording) {
@@ -608,7 +634,9 @@ const App::MovementCache& App::PrepareMovementPlot(bool mouseB) {
     auto& cache = mouseB ? movementB_ : movementA_;
     const auto& events = mouseB ? currentSession_.eventsB : currentSession_.eventsA;
     const bool xy = plotMode_ == 1;
-    const MovementKey key{sessionRevision_, events.size(), xy, enableTimeBinning_, timeWeightedBins_,
+    const bool weighted = movementView_ == MovementView::Smooth ?
+        MatchFit().valid && MatchFit().binning == LatencyBinning::TimeWeighted : timeWeightedBins_;
+    const MovementKey key{sessionRevision_, events.size(), movementView_, xy, weighted,
         enableGapInterpolation_, enableSmoothing_, timeBinMs_, gapThresholdMs_, gapSampleIntervalMs_,
         smoothingTimeMs_, mouseB && enableYScaleB_ ? yScaleB_ : 1.0f, smoothingMode_, smoothingSamples_};
     if (cache.valid && cache.key == key) return cache;
@@ -625,9 +653,9 @@ const App::MovementCache& App::PrepareMovementPlot(bool mouseB) {
     cache.values.clear();
     cache.y.clear();
 
-    const double threshold = key.binning ? (std::max)(key.gapMs, key.binMs * 1.5f) : key.gapMs;
-    const double step = key.binning ? key.binMs : key.gapStep;
-    const bool fill = key.fillGaps && std::isfinite(step) && step > 0;
+    const double threshold = key.view == MovementView::Bins ? (std::max)(key.gapMs, key.binMs * 1.5f) : key.gapMs;
+    const double step = key.view == MovementView::Bins ? key.binMs : key.gapStep;
+    const bool fill = key.view != MovementView::Smooth && key.fillGaps && std::isfinite(step) && step > 0;
     auto append = [&](double time, double value, double y) {
         if (fill && !cache.times.empty() && time - cache.times.back() > threshold) {
             // The middle of a long pause is a flat line. Only its ends need samples.
@@ -646,7 +674,21 @@ const App::MovementCache& App::PrepareMovementPlot(bool mouseB) {
         if (xy) cache.y.push_back(y);
     };
 
-    if (key.binning) {
+    if (key.view == MovementView::Smooth && !events.empty()) {
+        // Evaluate the same centered curve as the fit at half-ms spacing.
+        // No report is rounded to a display bin, even for mixed polling rates.
+        constexpr double spacing = 0.5;
+        const double origin = (events.front().timestamp - currentSession_.startTimestamp) *
+                              1000.0 / currentSession_.qpcFrequency;
+        const double duration = (events.back().timestamp - events.front().timestamp) *
+                                1000.0 / currentSession_.qpcFrequency;
+        const auto mode = weighted ? LatencyBinning::TimeWeighted : LatencyBinning::Arrival;
+        for (const auto& point : Analyzer::SmoothMotion(events, currentSession_.qpcFrequency, spacing, mode)) {
+            const double time = point.index * spacing;
+            if (time >= 0 && time <= duration)
+                append(origin + time, xy ? point.x : std::hypot(point.x, point.y), point.y);
+        }
+    } else if (key.view == MovementView::Bins) {
         for (const auto& bin : Analyzer::BinMovement(events, currentSession_.startTimestamp,
                  currentSession_.qpcFrequency, key.binMs, key.weighted)) {
             append((bin.index + 0.5) * key.binMs, xy ? bin.x : std::hypot(bin.x, bin.y), bin.y);

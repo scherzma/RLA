@@ -34,13 +34,15 @@ The [installation guide](docs/INSTALL.md) covers updates, saved files, and troub
 ![Both curves are drawn, then matching minima, maxima, and 50 % slope points are marked, and B−A is the median offset over the matched cycles.](docs/images/how-it-works.svg)
 
 1. Both mice make the same movement, because they are held and pressed together.
-2. RLA puts the reports of each mouse into common time bins and smooths both curves the same way.
+2. RLA builds a smooth movement curve for each mouse using the recorded times. Both curves use the same time scale, even at different polling rates.
 3. It finds the same features in both curves: minima, maxima, and the 50 % points on each slope. A feature counts only if the shape and direction around it match.
 4. Each matched cycle votes once. **B−A** is the median, and **Spread** is how much the matched points vary.
 
 ![RLA after Analyze latency: both curves, the Data age and Pipeline results, and the matched features.](docs/images/movement.png)
 
-*A real recording: OP1 8k v2 (A, wired, 8000 Hz) and WLMouse Miao (B, wireless, 1000 Hz). Data age: the OP1 is 0.14 ms faster. Pipeline: the Miao is 0.32 ms faster; it loses in Data age because its 1 ms report interval adds about (1 − 0.125) / 2 = 0.44 ms of sampling age.*
+*In the [sample recording](tests/data/latency-500hz-8000hz.json), the WLMouse Miao (A, 500 Hz) leads by 0.166 ms in Pipeline. The OP1 8k v2 (B, 8000 Hz) leads by 0.774 ms in Data age. The difference is close to the 0.94 ms of extra sampling age expected at 500 Hz.*
+
+**Display > Smooth comparison** shows movement in counts per millisecond. Select **Raw reports** to inspect individual events or **Time bins** to compare fixed windows. Analyzing a recording keeps your chosen view.
 
 ## Data age and pipeline
 
@@ -53,13 +55,13 @@ A mouse sends one report per polling interval T. Each report holds the motion of
 | **Data age (arrival time)**, default | When the movement reaches the PC: Pipeline plus the mean sampling age T/2. The counts stay at the time they arrive. | Which mouse moves the cursor sooner |
 | **Pipeline (time-weighted)** | Delay after sampling: sensor, firmware, link, and Windows. The counts of each report are spread over its interval, which removes the sampling age. | Is a difference caused by the polling rate, or by the sensor, firmware, or link? |
 
-For B-A: **Data age = Pipeline + (T_B - T_A) / 2**.
+For a steady report rate, the expected relationship is **Data age ≈ Pipeline + (T_B - T_A) / 2** for B-A.
 
 | Polling rate | 125 Hz | 250 Hz | 500 Hz | 1000 Hz | 2000 Hz | 4000 Hz | 8000 Hz |
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | Mean sampling age T/2 | 4 ms | 2 ms | 1 ms | 0.5 ms | 0.25 ms | 0.125 ms | 0.0625 ms |
 
-With A at 8000 Hz and B at 500 Hz, equal pipeline delays give a Pipeline result near 0 ms. Data age puts B about (2 - 0.125) / 2 = 0.94 ms later. The [regression checks](tests/Regression.cpp) allow an error below 0.05 ms for each result on synthetic recordings from 500 to 8000 Hz. In [32 real recordings](docs/TECHNICAL.md), measured Data age minus Pipeline matched (T_B - T_A) / 2 with a median deviation of 0.017 ms.
+With A at 8000 Hz and B at 500 Hz, equal pipeline delays give a Pipeline result near 0 ms. Data age puts B about (2 - 0.125) / 2 = 0.94 ms later. The [regression checks](tests/Regression.cpp) allow an error below 0.05 ms for each result on synthetic recordings from 500 to 8000 Hz. In [32 recordings analyzed before v1.4.1](docs/TECHNICAL.md), measured Data age minus Pipeline matched (T_B - T_A) / 2 with a median deviation of 0.017 ms.
 
 ## Library and rankings
 

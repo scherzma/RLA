@@ -390,8 +390,8 @@ struct AppRegressionAccess {
         session.endTimestamp = 1000000000000;
         session.eventsA = {{nullptr, 0, 2, 0}, {nullptr, session.endTimestamp, 0, -4}};
         app.RebuildPlotData();
-        app.enableTimeBinning_ = false;
-        app.enableSmoothing_ = false;
+        app.SetMovementView(App::MovementView::Reports);
+        app.enableGapInterpolation_ = true;
         for (int mode : {0, 1}) {
             app.plotMode_ = mode;
             const auto& curve = app.PrepareMovementPlot(false);
@@ -432,11 +432,28 @@ struct AppRegressionAccess {
         Check(!app.showLibrary_ && !app.highlightLatencyMatch_,"Startup must show recording with highlights off");
         const auto original=MouseLibrary::RecordingKey(app.currentSession_);
         const auto& curve=app.PrepareMovementPlot(false);
-        Check(!curve.times.empty() && curve.times.size()<session.eventsA.size(),"Default comparison must use common time bins");
+        Check(!curve.times.empty() && curve.times.size()<session.eventsA.size(),"Default comparison must draw a smooth rate curve");
         const auto builds=curve.builds;
         for (int i=0;i<100;++i) app.PrepareMovementPlot(false);
         Check(app.movementA_.builds==builds,"Unchanged movement curves must not be rebuilt while panning");
-        app.enableTimeBinning_=false; app.enableSmoothing_=false; app.enableGapInterpolation_=false;
+        // The default graph must track the result being inspected and preserve
+        // the time of each mouse on the original common clock.
+        app.latencyFit_ = Analyzer::FitLatency(session);
+        app.dataAgeFit_ = Analyzer::FitLatency(session, 4, LatencyBinning::Arrival);
+        Check(app.latencyFit_.valid && app.dataAgeFit_.valid, "Expected two fits for the plot test");
+        const auto& arrival = app.PrepareMovementPlot(true);
+        const double originalFirst = arrival.values.front();
+        const auto firstTime = (session.eventsB.front().timestamp - session.startTimestamp) * 1000.0 / session.qpcFrequency;
+        Check(std::abs(arrival.times.front() - firstTime) < 1e-9 && !arrival.key.weighted,
+              "Smooth display must retain B's original time and default to Data age");
+        app.matchView_ = 1;
+        const auto& pipeline = app.PrepareMovementPlot(true);
+        Check(pipeline.key.weighted && pipeline.values.front() != originalFirst,
+              "Selecting Pipeline must rebuild the curve with interval weighting");
+        app.SetMovementView(App::MovementView::Reports);
+        app.ApplyAutoScaleB();
+        Check(app.movementView_ == App::MovementView::Reports && !app.enableYScaleB_,
+              "Analyzing raw reports must preserve timestamps and raw amplitudes");
         const auto& raw=app.PrepareMovementPlot(false);
         Check(raw.times==app.liveTimesA_ && raw.values==app.liveVelocitiesA_,"Raw reports must remain available without smoothing");
         app.enableYScaleB_=true; app.yScaleB_=2;
@@ -717,9 +734,16 @@ struct AppRegressionAccess {
         app.currentSession_ = session;
         app.RebuildPlotData();
         app.ApplyAutoScaleB();
-        Check(app.enableYScaleB_ && app.enableTimeBinning_ && app.timeWeightedBins_ && app.timeBinMs_ == 2.0f,
-              "Auto scale must enable comparable time bins");
+        Check(app.enableYScaleB_ && app.movementView_ == App::MovementView::Smooth,
+              "Auto scale must preserve smooth comparison");
         Check(std::abs(app.yScaleB_ - 2.0f) < 0.08f, "Auto scale must reach the plot controls");
+        app.SetMovementView(App::MovementView::Bins);
+        app.timeWeightedBins_ = false;
+        app.timeBinMs_ = 1.25f;
+        app.ApplyAutoScaleB();
+        Check(app.movementView_ == App::MovementView::Bins && !app.timeWeightedBins_ && app.timeBinMs_ == 1.25f,
+              "Analysis must leave custom bins alone");
+        app.SetMovementView(App::MovementView::Smooth);
         const float previous = app.yScaleB_;
         app.currentSession_.eventsB.clear();
         app.ApplyAutoScaleB();
@@ -741,6 +765,7 @@ struct AppRegressionAccess {
                 ImGui::SetNextWindowSize(ImVec2(1280, 1000));
                 ImGui::Begin("Regression UI");
                 app.plotMode_ = mode;
+                app.SetMovementView(frame == 0 ? App::MovementView::Smooth : App::MovementView::Bins);
                 app.timeWeightedBins_ = frame == 0;
                 app.showInstantHz_ = true;
                 app.RenderPlotPanel();
@@ -851,6 +876,7 @@ struct AppRegressionAccess {
         Check(std::abs(app.liveVelocitiesA_[0] - 500000.0) < 0.01,
               "Movement magnitude must not overflow");
 
+        app.SetMovementView(App::MovementView::Bins);
         app.timeWeightedBins_ = false;
         app.enableSmoothing_ = false;
         app.timeBinMs_ = 1;
@@ -948,6 +974,35 @@ static void RunBinningChecks() {
           "Time weighting must reduce bin-boundary spikes in steady motion with arrival jitter");
     std::cout << "Steady-motion bin RMS error: event totals=" << rawError
               << ", time-weighted=" << weightedError << " counts (target 200).\n";
+
+    for (const auto mode : {LatencyBinning::Arrival, LatencyBinning::TimeWeighted}) {
+        // Alternating arrival jitter used to produce sharp steps for steady motion.
+        const auto curve = Analyzer::SmoothMotion(events, 1000000, 0.5, mode);
+        double worst = 0;
+        for (const auto& p : curve) if (p.index >= 20 && p.index < 1980)
+            worst = (std::max)(worst, std::abs(p.x - 100));
+        Check(curve.size() > 1900 && worst < 0.05, "Steady movement must stay smooth across jittered arrivals");
+
+        // A single report displaced from the grid must preserve both signed
+        // counts and center of mass, even when a read contains two packets.
+        const std::vector<MouseEvent> pulse{{nullptr, 100, 0, 0}, {nullptr, 1237, 42, -7}, {nullptr, 1237, 0, 5}};
+        const auto points = Analyzer::SmoothMotion(pulse, 1000000, 0.25, mode);
+        double x = 0, y = 0, moment = 0;
+        for (const auto& p : points) {
+            x += p.x * 0.25; y += p.y * 0.25;
+            moment += p.x * 0.25 * (p.index * 0.25);
+        }
+        Check(std::abs(x - 42) < 1e-8 && std::abs(y + 2) < 1e-8 &&
+              std::abs(moment / x - (mode == LatencyBinning::Arrival ? 1.137 : 0.5685)) < 1e-8,
+              "Smoothing must preserve signed motion and the chosen report timing model");
+        const auto sparse = Analyzer::SmoothMotion({{nullptr, 0, 3, 0}, {nullptr, 3600000000LL, 9, 0}}, 1000000, 0.25, mode);
+        Check(!sparse.empty() && sparse.size() <= 132 && sparse.front().index < 0 && sparse.back().index > 14000000,
+              "Long idle gaps must stay sparse");
+        Check(Analyzer::SmoothMotion(pulse, 0, 0.25, mode).empty() &&
+              Analyzer::SmoothMotion(pulse, 1000000, 0, mode).empty() &&
+              Analyzer::SmoothMotion({{nullptr, 2, 1, 0}, {nullptr, 1, 3, 0}}, 1000000, 0.25, mode).empty(),
+              "Smooth motion rejects invalid clocks, spacing and unordered events");
+    }
 
     auto conserved = [&](const std::vector<MouseEvent>& input, double binMs, bool useTime) {
         const auto bins = Analyzer::BinMovement(input, start, 1000000, binMs, useTime);
@@ -1261,8 +1316,8 @@ static void RunDataAgeChecks() {
     Check(Analyzer::BinArrival(events, 1000, 0, 1).empty() && Analyzer::BinArrival(events, 1000, 1000000, 0).empty(),
           "Arrival binning must reject invalid clocks and widths");
 
-    // Saved hardware recording: 500 Hz A, 8 kHz B. The time-weighted result
-    // must match the value saved by the build before data age was added.
+    // Saved hardware recording: 500 Hz A, 8 kHz B. Check the centered fit
+    // against its replay baseline and independent timing invariants below.
     DataStore store;
     const auto sample = store.LoadFromJson(testData / "latency-500hz-8000hz.json");
     Check(sample.has_value(), "The saved latency sample must load");
@@ -1271,12 +1326,47 @@ static void RunDataAgeChecks() {
     std::cout << std::setprecision(17) << "Saved sample pipeline=" << saved.differenceMs << " spread=" << saved.spreadMs
               << " cycles=" << saved.matchedCycles << " data age=" << savedAge.differenceMs << " cycles=" << savedAge.matchedCycles
               << std::setprecision(6) << '\n';
-    Check(saved.valid && saved.matchedCycles == 19 && saved.matches.size() == 60 &&
-          std::abs(saved.differenceMs - 0.22843188218303112) < 1e-9 && std::abs(saved.spreadMs - 0.2573696384176287) < 1e-9,
+    Check(saved.valid && saved.matchedCycles == 20 && saved.matches.size() == 64 &&
+          std::abs(saved.differenceMs - 0.16585271899151621) < 1e-9 && std::abs(saved.spreadMs - 0.2462972474364733) < 1e-9,
           "The time-weighted result of a saved recording must not change");
     // A at 500 Hz carries (2 - 0.125) / 2 ms more sampling age than B at 8 kHz.
     Check(savedAge.valid && std::abs(saved.differenceMs - savedAge.differenceMs - 0.9375) < 0.25,
           "The saved 500 Hz recording must show the expected data age offset");
+    // Change the record button time without moving a single event. Then
+    // change B alone by a known, non-grid delay. Both checks must hold for
+    // individual feature times and the overall estimate, including swapped A/B.
+    for (const auto& reference : {saved, savedAge}) {
+        auto shifted = *sample;
+        for (const int64_t pad : {1, 347, 8000, 15731, 19999}) {
+            shifted.startTimestamp = sample->startTimestamp - pad;
+            const auto result = Analyzer::FitLatency(shifted, 4, reference.binning);
+            Check(result.valid && result.matches.size() == reference.matches.size() &&
+                  result.matchedCycles == reference.matchedCycles &&
+                  std::abs(result.differenceMs - reference.differenceMs) < 1e-9 &&
+                  std::abs(result.spreadMs - reference.spreadMs) < 1e-9,
+                  "Leading idle time must not change accepted features, spread or latency");
+            for (size_t i = 0; i < result.matches.size(); ++i) {
+                const auto& original = reference.matches[i];
+                const auto& match = result.matches[i];
+                const double elapsed = pad * 1000.0 / shifted.qpcFrequency;
+                Check(match.feature == original.feature &&
+                      std::abs(match.timeA - original.timeA - elapsed) < 1e-9 &&
+                      std::abs(match.timeB - original.timeB - elapsed) < 1e-9,
+                      "Markers must stay on the original reports when session time changes");
+            }
+        }
+        constexpr int64_t ticks = 1739;
+        for (auto& event : shifted.eventsB) event.timestamp += ticks;
+        shifted.endTimestamp += ticks;
+        const double delay = ticks * 1000.0 / shifted.qpcFrequency;
+        const auto result = Analyzer::FitLatency(shifted, 4, reference.binning);
+        Check(result.valid && std::abs(result.differenceMs - reference.differenceMs - delay) < 1e-9,
+              "B's added delay must survive smoothing");
+        std::swap(shifted.eventsA, shifted.eventsB);
+        const auto reverse = Analyzer::FitLatency(shifted, 4, reference.binning);
+        Check(reverse.valid && std::abs(result.differenceMs + reverse.differenceMs) < 1e-9,
+              "Swapping mice must negate the measured delay");
+    }
     std::cout << "Pipeline and data age checks passed.\n";
 }
 
